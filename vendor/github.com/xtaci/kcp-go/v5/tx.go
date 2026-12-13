@@ -34,9 +34,14 @@ func (s *UDPSession) defaultTx(txqueue []ipv4.Message) {
 	nbytes := 0
 	npkts := 0
 	for k := range txqueue {
+		if s.stopTx.Load() {
+			break
+		}
 		n, err := s.conn.WriteTo(txqueue[k].Buffers[0], txqueue[k].Addr)
 		if err != nil {
-			s.notifyWriteError(errors.WithStack(err))
+			if !s.stopTx.Load() {
+				s.notifyWriteError(errors.WithStack(err))
+			}
 			break
 		}
 

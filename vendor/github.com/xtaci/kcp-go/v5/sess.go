@@ -46,7 +46,6 @@
 package kcp
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"hash/crc32"
@@ -89,6 +88,9 @@ const (
 
 	// max batch size
 	maxBatchSize = 64
+
+	// Bound best-effort flushing if a transport blocks inside WriteTo.
+	closeFlushTimeout = 100 * time.Millisecond
 )
 
 var (
@@ -156,6 +158,8 @@ type (
 
 		// packets waiting to be sent on wire
 		chPostProcessing chan sendRequest
+		postDone         chan struct{}
+		stopTx           atomic.Bool
 
 		// platform-dependent optimizations
 		platform platform
@@ -194,6 +198,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 	sess.chSocketReadError = make(chan struct{})
 	sess.chSocketWriteError = make(chan struct{})
 	sess.chPostProcessing = make(chan sendRequest, devBacklog)
+	sess.postDone = make(chan struct{})
 	sess.remote = remote
 	sess.conn = conn
 	sess.ownConn = ownConn
@@ -359,6 +364,10 @@ RESET_TIMER:
 
 		s.mu.Lock()
 
+		if s.isClosed() {
+			s.mu.Unlock()
+			return 0, errors.WithStack(io.ErrClosedPipe)
+		}
 		// make sure write do not overflow the max sliding window on both side
 		waitsnd := s.kcp.WaitSnd()
 		if waitsnd < int(s.kcp.snd_wnd) {
@@ -422,7 +431,19 @@ func (s *UDPSession) isClosed() bool {
 func (s *UDPSession) Close() error {
 	var once bool
 	s.dieOnce.Do(func() {
+		// Both producers hold mu. Queue the final KCP output before publishing
+		// shutdown, so the sender sees a stable queue when it starts draining.
+		s.mu.Lock()
+		// Close can precede the first scheduler tick. Use the same one-segment
+		// initial congestion window KCP normally sets at the end of that tick.
+		if s.kcp.nocwnd == 0 && s.kcp.cwnd == 0 {
+			s.kcp.cwnd = 1
+			s.kcp.incr = s.kcp.mss
+		}
+		s.kcp.flush(IKCP_FLUSH_FULL)
 		close(s.die)
+		close(s.chPostProcessing)
+		s.mu.Unlock()
 		once = true
 	})
 
@@ -432,17 +453,21 @@ func (s *UDPSession) Close() error {
 
 	atomic.AddUint64(&DefaultSnmp.CurrEstab, ^uint64(0))
 
-	// try best to send all queued messages especially the data in txqueue
-	s.mu.Lock()
-	s.kcp.flush((IKCP_FLUSH_FULL))
-	s.mu.Unlock()
-
 	if s.l != nil { // belongs to listener
 		s.l.closeSession(s.remote)
 		return nil
 	}
 
 	if s.ownConn { // client socket close
+		// Let immediately eligible packets finish. Never wait on rate credits
+		// or hold mu during I/O. Closing the socket unblocks a stuck write.
+		timer := time.NewTimer(closeFlushTimeout)
+		defer timer.Stop()
+		select {
+		case <-s.postDone:
+		case <-timer.C:
+			s.stopTx.Store(true)
+		}
 		return s.conn.Close()
 	}
 
@@ -635,106 +660,97 @@ func (s *UDPSession) Control(f func(conn net.PacketConn) error) error {
 //
 //	KCP output -> FEC encoding -> CRC32 integrity -> Encryption -> TxQueue
 func (s *UDPSession) postProcess() {
+	defer close(s.postDone)
 	txqueue := make([]ipv4.Message, 0, devBacklog)
-	chDie := s.die
 
-	for {
-		select {
-		case req := <-s.chPostProcessing: // dequeue from post processing
-			buf := req.buffer
-			oob := req.oob
+	for req := range s.chPostProcessing {
+		// Finish recycling any partial batch before discarding queued buffers.
+		if len(txqueue) == 0 && s.stopTx.Load() {
+			defaultBufferPool.Put(req.buffer)
+			continue
+		}
+		buf := req.buffer
+		oob := req.oob
 
-			var ecc [][]byte
+		var ecc [][]byte
 
-			// 1. FEC encoding
-			if s.fecEncoder != nil {
-				if !oob {
-					ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
-				} else {
-					s.fecEncoder.encodeOOB(buf)
-				}
+		// 1. FEC encoding
+		if s.fecEncoder != nil {
+			if !oob {
+				ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
+			} else {
+				s.fecEncoder.encodeOOB(buf)
 			}
+		}
 
-			// 2. Encryption
-			switch block := s.block.(type) {
-			case nil:
-			case *aeadCrypt: // AEAD mode
-				nonceSize := block.NonceSize()
+		// 2. Encryption
+		switch block := s.block.(type) {
+		case nil:
+		case *aeadCrypt: // AEAD mode
+			nonceSize := block.NonceSize()
 
-				dst := buf[:nonceSize]
-				nonce := buf[:nonceSize]
-				plaintext := buf[nonceSize:]
+			dst := buf[:nonceSize]
+			nonce := buf[:nonceSize]
+			plaintext := buf[nonceSize:]
+
+			fillRand(nonce)
+			buf = block.Seal(dst, nonce, plaintext, nil)
+
+			for k := range ecc {
+				dst := ecc[k][:nonceSize]
+				nonce := ecc[k][:nonceSize]
+				plaintext := ecc[k][nonceSize:]
 
 				fillRand(nonce)
-				buf = block.Seal(dst, nonce, plaintext, nil)
-
-				for k := range ecc {
-					dst := ecc[k][:nonceSize]
-					nonce := ecc[k][:nonceSize]
-					plaintext := ecc[k][nonceSize:]
-
-					fillRand(nonce)
-					ecc[k] = block.Seal(dst, nonce, plaintext, nil)
-				}
-			default: // Cipher Feedback (CFB) mode
-				fillRand(buf[:nonceSize])
-				checksum := crc32.ChecksumIEEE(buf[cryptHeaderSize:])
-				binary.LittleEndian.PutUint32(buf[nonceSize:], checksum)
-				block.Encrypt(buf, buf)
-
-				for k := range ecc {
-					fillRand(ecc[k][:nonceSize])
-					checksum := crc32.ChecksumIEEE(ecc[k][cryptHeaderSize:])
-					binary.LittleEndian.PutUint32(ecc[k][nonceSize:], checksum)
-					block.Encrypt(ecc[k], ecc[k])
-				}
+				ecc[k] = block.Seal(dst, nonce, plaintext, nil)
 			}
+		default: // Cipher Feedback (CFB) mode
+			fillRand(buf[:nonceSize])
+			checksum := crc32.ChecksumIEEE(buf[cryptHeaderSize:])
+			binary.LittleEndian.PutUint32(buf[nonceSize:], checksum)
+			block.Encrypt(buf, buf)
 
-			// 3. TxQueue
-			var msg ipv4.Message
-			msg.Addr = s.remote
-
-			// original copy, move buf to txqueue directly
-			msg.Buffers = [][]byte{buf}
-			txqueue = append(txqueue, msg)
-
-			// dup copies for testing if set
-			for i := 0; i < s.dup; i++ {
-				bts := defaultBufferPool.Get()[:len(buf)]
-				copy(bts, buf)
-				msg.Buffers = [][]byte{bts}
-				txqueue = append(txqueue, msg)
-			}
-
-			// parity
 			for k := range ecc {
-				bts := defaultBufferPool.Get()[:len(ecc[k])]
-				copy(bts, ecc[k])
-				msg.Buffers = [][]byte{bts}
-				txqueue = append(txqueue, msg)
+				fillRand(ecc[k][:nonceSize])
+				checksum := crc32.ChecksumIEEE(ecc[k][cryptHeaderSize:])
+				binary.LittleEndian.PutUint32(ecc[k][nonceSize:], checksum)
+				block.Encrypt(ecc[k], ecc[k])
 			}
+		}
 
-			// transmit when chPostProcessing is empty or we've reached max batch size
-			if len(s.chPostProcessing) == 0 || len(txqueue) >= maxBatchSize {
-				s.transmitQueue(txqueue)
-				// recycle
-				for k := range txqueue {
-					defaultBufferPool.Put(txqueue[k].Buffers[0])
-					txqueue[k].Buffers = nil
-				}
-				txqueue = txqueue[:0]
+		// 3. TxQueue
+		var msg ipv4.Message
+		msg.Addr = s.remote
+
+		// original copy, move buf to txqueue directly
+		msg.Buffers = [][]byte{buf}
+		txqueue = append(txqueue, msg)
+
+		// dup copies for testing if set
+		for i := 0; i < s.dup; i++ {
+			bts := defaultBufferPool.Get()[:len(buf)]
+			copy(bts, buf)
+			msg.Buffers = [][]byte{bts}
+			txqueue = append(txqueue, msg)
+		}
+
+		// parity
+		for k := range ecc {
+			bts := defaultBufferPool.Get()[:len(ecc[k])]
+			copy(bts, ecc[k])
+			msg.Buffers = [][]byte{bts}
+			txqueue = append(txqueue, msg)
+		}
+
+		// transmit when chPostProcessing is empty or we've reached max batch size
+		if len(s.chPostProcessing) == 0 || len(txqueue) >= maxBatchSize {
+			s.transmitQueue(txqueue)
+			// recycle
+			for k := range txqueue {
+				defaultBufferPool.Put(txqueue[k].Buffers[0])
+				txqueue[k].Buffers = nil
 			}
-
-			// re-enable die channel
-			chDie = s.die
-
-		case <-chDie:
-			// remaining packets in txqueue should be sent out
-			if len(s.chPostProcessing) > 0 {
-				chDie = nil // block chDie temporarily
-				continue
-			}
-			return
+			txqueue = txqueue[:0]
 		}
 	}
 }
@@ -743,15 +759,14 @@ func (s *UDPSession) postProcess() {
 // flush check. Each wire datagram is at most mtuLimit bytes, so sending at
 // most maxBatchSize whole datagrams fits the burst set by SetRateLimit.
 func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
-	for len(queue) > 0 && s.socketWriteError.Load() == nil {
+	for len(queue) > 0 && !s.stopTx.Load() && s.socketWriteError.Load() == nil {
 		batch := queue[:min(len(queue), maxBatchSize)]
 		bytesToSend := 0
 		for i := range batch {
 			bytesToSend += len(batch[i].Buffers[0])
 		}
-		if limiter, ok := s.rateLimiter.Load().(*rate.Limiter); ok {
-			if err := limiter.WaitN(context.Background(), bytesToSend); err != nil {
-				s.notifyWriteError(errors.Wrap(err, "KCP rate limit"))
+		if limiter, ok := s.rateLimiter.Load().(*rate.Limiter); ok && limiter.Limit() != rate.Inf {
+			if !s.waitForPacing(limiter, bytesToSend) {
 				return
 			}
 		}
@@ -759,6 +774,32 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
 		queue = queue[len(batch):]
 	}
+}
+
+// Keep close-time flushing within the configured rate. Once a waiting
+// batch is canceled, later packets cannot overtake it or wait for credit.
+func (s *UDPSession) waitForPacing(limiter *rate.Limiter, n int) bool {
+	now := time.Now()
+	reservation := limiter.ReserveN(now, n)
+	if !reservation.OK() {
+		s.notifyWriteError(errors.Errorf("KCP rate limit: batch of %d bytes exceeds burst %d", n, limiter.Burst()))
+		return false
+	}
+	if delay := reservation.DelayFrom(now); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			if !s.isClosed() {
+				return true
+			}
+		case <-s.die:
+		}
+		reservation.Cancel()
+		s.stopTx.Store(true)
+		return false
+	}
+	return !s.stopTx.Load()
 }
 
 // sess update to trigger protocol
@@ -885,12 +926,14 @@ func (s *UDPSession) SendOOB(data []byte) error {
 // Both callers hold s.mu, so delivery must never block. KCP can retransmit
 // dropped data and OOB delivery remains best effort.
 func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
+	// Close shuts the queue under the same lock, after the final flush.
+	if s.isClosed() {
+		defaultBufferPool.Put(req.buffer)
+		return io.ErrClosedPipe
+	}
 	select {
 	case s.chPostProcessing <- req:
 		return nil
-	case <-s.die:
-		defaultBufferPool.Put(req.buffer)
-		return io.ErrClosedPipe
 	default:
 		atomic.AddUint64(&DefaultSnmp.PostQueueDrops, 1)
 		defaultBufferPool.Put(req.buffer)

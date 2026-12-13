@@ -43,10 +43,12 @@ func (s *UDPSession) tx(txqueue []ipv4.Message) {
 	// x/net version
 	nbytes := 0
 	npkts := 0
-	for len(txqueue) > 0 {
+	for len(txqueue) > 0 && !s.stopTx.Load() {
 		n, err := s.platform.batchConn.WriteBatch(txqueue, 0)
 		if err != nil {
-			s.notifyWriteError(errors.WithStack(err))
+			if !s.stopTx.Load() {
+				s.notifyWriteError(errors.WithStack(err))
+			}
 			break
 		}
 
