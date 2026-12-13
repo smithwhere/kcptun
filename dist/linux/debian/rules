@@ -3,6 +3,9 @@
 VERSION := $(shell dpkg-parsechangelog --show-field Version)
 LDFLAGS := -X main.VERSION=$(VERSION) -s -w
 
+# The Go linker strips DWARF with -s -w. There is no debug data for dwz.
+override_dh_dwz:
+
 override_dh_clean:
 	rm -f kcptun-client kcptun-server
 	dh_clean
@@ -12,7 +15,7 @@ override_dh_auto_build:
 	go build -mod=vendor -o kcptun-client \
 		-ldflags "$(LDFLAGS)" \
 		./client
-		
+
 	# build server
 	go build -mod=vendor -o kcptun-server \
 		-ldflags "$(LDFLAGS)" \
