@@ -38,11 +38,13 @@ jobs:
         shell: bash
         run: |
           go test -c -race -mod=vendor -o "$RUNNER_TEMP/tcpraw.test" ./vendor/github.com/xtaci/tcpraw
-          # Use a private user and network namespace. No host raw socket access.
-          unshare --user --map-root-user --net sh -ec '
-            ip link set lo up
-            exec "$1" -test.v -test.timeout=120s
-          ' sh "$RUNNER_TEMP/tcpraw.test" | tee "$RUNNER_TEMP/tcpraw.log"
+          # Match the race binary's libc and expose only loopback to the tests.
+          . /etc/os-release
+          docker run --rm --network=none --read-only --cap-drop=ALL --cap-add=NET_RAW \
+            --security-opt=no-new-privileges \
+            --mount "type=bind,source=$RUNNER_TEMP/tcpraw.test,target=/tcpraw.test,readonly" \
+            --entrypoint /tcpraw.test "ubuntu:$VERSION_ID" -test.v -test.timeout=120s \
+            | tee "$RUNNER_TEMP/tcpraw.log"
           for name in TestDialFailureDoesNotLeakRawSocket TestWriteToReturnsRawSocketFailure; do
             grep -q "^--- PASS: $name " "$RUNNER_TEMP/tcpraw.log"
           done
