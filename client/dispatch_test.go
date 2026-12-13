@@ -151,24 +151,33 @@ func TestTimedOutCreationReleasesSlotAndClosesLateSession(t *testing.T) {
 	var mu sync.Mutex
 	gate := make(chan struct{})
 	started := make(chan struct{})
-	completed := make(chan struct{})
 	late := testSession(t)
 	pending, per := make(chan struct{}, 1), make(chan struct{}, 1)
 	conn := &closeProbe{make(chan struct{})}
 	limiter := make(chan struct{}, 1)
 	dispatchSlot(&mu, pending, per, 30*time.Millisecond, conn, func(ctx context.Context) {
-		defer close(completed)
 		_, err := createSessionBounded(ctx, limiter, func(context.Context) (*smux.Session, error) { close(started); <-gate; return late, nil })
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("got %v, expected deadline", err)
 		}
 	})
-	<-started
 	select {
-	case <-completed:
+	case <-started:
 	case <-time.After(time.Second):
 		close(gate)
-		t.Fatal("slot setup remained blocked")
+		t.Fatal("dial did not start")
+	}
+	// The setup callback returns before dispatchSlot unlocks the slot.
+	// Reacquire the single permit released after unlocking, with the dial still blocked.
+	select {
+	case per <- struct{}{}:
+		<-per
+	case <-time.After(time.Second):
+		close(gate)
+		t.Fatal("slot capacity was not released after timeout")
+	}
+	if len(pending) != 0 {
+		t.Error("global capacity was not released after timeout")
 	}
 	if !mu.TryLock() {
 		close(gate)
@@ -176,14 +185,10 @@ func TestTimedOutCreationReleasesSlotAndClosesLateSession(t *testing.T) {
 	}
 	mu.Unlock()
 	close(gate)
-	deadline := time.After(time.Second)
-	for !late.IsClosed() {
-		select {
-		case <-deadline:
-			t.Fatal("late session leaked")
-		default:
-			time.Sleep(time.Millisecond)
-		}
+	select {
+	case <-late.CloseChan():
+	case <-time.After(time.Second):
+		t.Fatal("late session leaked")
 	}
 }
 
