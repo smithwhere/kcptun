@@ -134,13 +134,13 @@ type (
 		fecEncoder *fecEncoder
 
 		// settings
-		remote     net.Addr     // remote peer address
-		rd         atomic.Value // read deadline
-		wd         atomic.Value // write deadline
-		headerSize int          // the header size additional to a KCP frame
-		ackNoDelay bool         // send ack immediately for each incoming packet(testing purpose)
-		writeDelay bool         // delay kcp.flush() for Write() for bulk transfer
-		dup        int          // duplicate udp packets(testing purpose)
+		remote     net.Addr   // remote peer address
+		rd         ioDeadline // read deadline
+		wd         ioDeadline // write deadline
+		headerSize int        // the header size additional to a KCP frame
+		ackNoDelay bool       // send ack immediately for each incoming packet(testing purpose)
+		writeDelay bool       // delay kcp.flush() for Write() for bulk transfer
+		dup        int        // duplicate udp packets(testing purpose)
 
 		// notifications
 		die          chan struct{} // notify current session has Closed
@@ -267,16 +267,6 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 
 // Read implements net.Conn
 func (s *UDPSession) Read(b []byte) (n int, err error) {
-RESET_TIMER:
-	var timeout *time.Timer
-	// deadline for current reading operation
-	var c <-chan time.Time
-	if trd, ok := s.rd.Load().(time.Time); ok && !trd.IsZero() {
-		timeout = time.NewTimer(time.Until(trd))
-		c = timeout.C
-		defer timeout.Stop()
-	}
-
 	for {
 		s.mu.Lock()
 		// bufptr points to the current position of recvbuf,
@@ -324,11 +314,7 @@ RESET_TIMER:
 		// next data packet arrives.
 		select {
 		case <-s.chReadEvent:
-			if timeout != nil {
-				timeout.Stop()
-				goto RESET_TIMER
-			}
-		case <-c:
+		case <-s.rd.wait():
 			return 0, errors.WithStack(errTimeout)
 		case <-s.chSocketReadError:
 			return 0, s.socketReadError.Load().(error)
@@ -343,15 +329,6 @@ func (s *UDPSession) Write(b []byte) (n int, err error) { return s.WriteBuffers(
 
 // WriteBuffers write a vector of byte slices to the underlying connection
 func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
-RESET_TIMER:
-	var timeout *time.Timer
-	var c <-chan time.Time
-	if twd, ok := s.wd.Load().(time.Time); ok && !twd.IsZero() {
-		timeout = time.NewTimer(time.Until(twd))
-		c = timeout.C
-		defer timeout.Stop()
-	}
-
 	for {
 		// check for connection close and socket error
 		select {
@@ -404,11 +381,7 @@ RESET_TIMER:
 		// transmit buffer to become available again.
 		select {
 		case <-s.chWriteEvent:
-			if timeout != nil {
-				timeout.Stop()
-				goto RESET_TIMER
-			}
-		case <-c:
+		case <-s.wd.wait():
 			return 0, errors.WithStack(errTimeout)
 		case <-s.chSocketWriteError:
 			return 0, s.socketWriteError.Load().(error)
@@ -452,9 +425,11 @@ func (s *UDPSession) Close() error {
 	}
 
 	atomic.AddUint64(&DefaultSnmp.CurrEstab, ^uint64(0))
+	s.rd.set(time.Time{})
+	s.wd.set(time.Time{})
 
 	if s.l != nil { // belongs to listener
-		s.l.closeSession(s.remote)
+		s.l.closeSession(s)
 		return nil
 	}
 
@@ -480,26 +455,22 @@ func (s *UDPSession) LocalAddr() net.Addr { return s.conn.LocalAddr() }
 // RemoteAddr returns the remote network address. The Addr returned is shared by all invocations of RemoteAddr, so do not modify it.
 func (s *UDPSession) RemoteAddr() net.Addr { return s.remote }
 
-// SetDeadline sets the deadline associated with the listener. A zero time value disables the deadline.
+// SetDeadline sets the read and write deadlines for current and future calls.
 func (s *UDPSession) SetDeadline(t time.Time) error {
-	s.rd.Store(t)
-	s.wd.Store(t)
-	s.notifyReadEvent()
-	s.notifyWriteEvent()
+	s.rd.set(t)
+	s.wd.set(t)
 	return nil
 }
 
 // SetReadDeadline implements the Conn SetReadDeadline method.
 func (s *UDPSession) SetReadDeadline(t time.Time) error {
-	s.rd.Store(t)
-	s.notifyReadEvent()
+	s.rd.set(t)
 	return nil
 }
 
 // SetWriteDeadline implements the Conn SetWriteDeadline method.
 func (s *UDPSession) SetWriteDeadline(t time.Time) error {
-	s.wd.Store(t)
-	s.notifyWriteEvent()
+	s.wd.set(t)
 	return nil
 }
 
@@ -1124,20 +1095,18 @@ type (
 		conn         net.PacketConn // the underlying packet connection
 		ownConn      bool           // true if we created conn internally, false if provided by caller
 
-		sessions        map[string]*UDPSession // all sessions accepted by this Listener
-		sessionLock     sync.RWMutex
-		chAccepts       chan *UDPSession // Listen() backlog
-		chSessionClosed chan net.Addr    // session close queue
-
-		die     chan struct{} // notify the listener has closed
-		dieOnce sync.Once
+		sessions    map[string]*UDPSession // pending and accepted sessions
+		sessionLock sync.RWMutex           // also guards publication against Close
+		controlLock sync.Mutex             // never hold sessionLock across caller code
+		chAccepts   chan *UDPSession       // Listen() backlog
+		die         chan struct{}          // notify the listener has closed
 
 		// socket error handling
 		socketReadError     atomic.Value
 		chSocketReadError   chan struct{}
 		socketReadErrorOnce sync.Once
 
-		rd atomic.Value // read deadline for Accept()
+		rd ioDeadline // read deadline for Accept()
 	}
 )
 
@@ -1186,8 +1155,10 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 	}
 
 	// look for existing session
+	key := addr.String()
 	l.sessionLock.RLock()
-	s, exist := l.sessions[addr.String()]
+	s, exist := l.sessions[key]
+	closed := l.isClosed()
 	l.sessionLock.RUnlock()
 
 	var conv, sn uint32
@@ -1233,7 +1204,7 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 			return
 		}
 		// conversation id mismatched, only accept reset packet with sn == 0
-		if sn != 0 {
+		if sn != 0 || closed {
 			return
 		}
 		// Close will remove the session from listener's session map,
@@ -1243,7 +1214,7 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 
 	// The connection does not exist, try to create a new one.
 	// But if we don't have a valid conversation id, nothing we can do here except dropping the packet.
-	if !hasConv {
+	if !hasConv || closed {
 		return
 	}
 
@@ -1257,9 +1228,16 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 	s = newUDPSession(conv, l.dataShards, l.parityShards, l, l.conn, false, addr, l.block)
 	s.kcpInput(data)
 	l.sessionLock.Lock()
-	l.sessions[addr.String()] = s
-	l.sessionLock.Unlock()
+	if l.isClosed() {
+		l.sessionLock.Unlock()
+		s.discardPending()
+		return
+	}
+	// The monitor is the only producer. Publish under the same lock as
+	// Close, so a session cannot be queued after the backlog was drained.
+	l.sessions[key] = s
 	l.chAccepts <- s
+	l.sessionLock.Unlock()
 }
 
 func (l *Listener) notifyReadError(err error) {
@@ -1330,23 +1308,25 @@ func (l *Listener) Accept() (net.Conn, error) {
 
 // AcceptKCP accepts a KCP connection
 func (l *Listener) AcceptKCP() (*UDPSession, error) {
-	var timeout <-chan time.Time
-	if tdeadline, ok := l.rd.Load().(time.Time); ok && !tdeadline.IsZero() {
-		timer := time.NewTimer(time.Until(tdeadline))
-		defer timer.Stop()
-
-		timeout = timer.C
-	}
-
-	select {
-	case <-timeout:
-		return nil, errors.WithStack(errTimeout)
-	case c := <-l.chAccepts:
-		return c, nil
-	case <-l.chSocketReadError:
-		return nil, l.socketReadError.Load().(error)
-	case <-l.die:
-		return nil, errors.WithStack(io.ErrClosedPipe)
+	for {
+		select {
+		case <-l.rd.wait():
+			return nil, errors.WithStack(errTimeout)
+		case c := <-l.chAccepts:
+			// A concurrent Close may have won while we were receiving.
+			// Once dequeued, only this caller owns the pending session.
+			if l.isClosed() {
+				c.discardPending()
+				return nil, errors.WithStack(io.ErrClosedPipe)
+			}
+			if !c.isClosed() { // a newer conversation can replace a queued one
+				return c, nil
+			}
+		case <-l.chSocketReadError:
+			return nil, l.socketReadError.Load().(error)
+		case <-l.die:
+			return nil, errors.WithStack(io.ErrClosedPipe)
+		}
 	}
 }
 
@@ -1359,7 +1339,7 @@ func (l *Listener) SetDeadline(t time.Time) error {
 
 // SetReadDeadline implements the Conn SetReadDeadline method.
 func (l *Listener) SetReadDeadline(t time.Time) error {
-	l.rd.Store(t)
+	l.rd.set(t)
 	return nil
 }
 
@@ -1368,44 +1348,67 @@ func (l *Listener) SetWriteDeadline(t time.Time) error {
 	return errInvalidOperation
 }
 
-// Close stops listening on the UDP address, and closes the socket
-func (l *Listener) Close() error {
-	var once bool
-	l.dieOnce.Do(func() {
-		close(l.die)
-		once = true
-	})
+func (l *Listener) isClosed() bool {
+	select {
+	case <-l.die:
+		return true
+	default:
+		return false
+	}
+}
 
-	if !once {
+// Sessions not yet handed to AcceptKCP have no owner to close them.
+// Do not flush their queued packets to a socket that is being released.
+func (s *UDPSession) discardPending() {
+	s.stopTx.Store(true)
+	s.Close()
+}
+
+// Close stops accepting new sessions and releases the unclaimed backlog.
+// Callers retain ownership of previously accepted sessions and borrowed sockets.
+func (l *Listener) Close() error {
+	l.sessionLock.Lock()
+	if l.isClosed() {
+		l.sessionLock.Unlock()
 		return errors.WithStack(io.ErrClosedPipe)
 	}
+	close(l.die)
+	l.sessionLock.Unlock()
+	l.rd.set(time.Time{})
 
-	if l.ownConn {
-		return l.conn.Close()
+	// Session.Close removes itself from the map and takes sessionLock.
+	// No new sessions can be published now. Race only with other receivers.
+	for {
+		select {
+		case s := <-l.chAccepts:
+			s.discardPending()
+		default:
+			if l.ownConn {
+				return l.conn.Close()
+			}
+			return nil
+		}
 	}
-
-	return nil
 }
 
 // Control applys a procedure to the underly socket fd.
 // CAUTION: BE VERY CAREFUL TO USE THIS FUNCTION, YOU MAY BREAK THE PROTOCOL.
 func (l *Listener) Control(f func(conn net.PacketConn) error) error {
-	l.sessionLock.Lock()
-	defer l.sessionLock.Unlock()
+	l.controlLock.Lock()
+	defer l.controlLock.Unlock()
 
 	return f(l.conn)
 }
 
-// closeSession notify the listener that a session has closed
-func (l *Listener) closeSession(remote net.Addr) (ret bool) {
+// Do not remove a replacement conversation when an older session closes.
+func (l *Listener) closeSession(s *UDPSession) {
+	key := s.remote.String()
 	l.sessionLock.Lock()
 	defer l.sessionLock.Unlock()
 
-	if _, ok := l.sessions[remote.String()]; ok {
-		delete(l.sessions, remote.String())
-		return true
+	if l.sessions[key] == s {
+		delete(l.sessions, key)
 	}
-	return false
 }
 
 // Addr returns the listener's network address, The Addr returned is shared by all invocations of Addr, so do not modify it.
@@ -1450,7 +1453,6 @@ func serveConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketCo
 	l.ownConn = ownConn
 	l.sessions = make(map[string]*UDPSession)
 	l.chAccepts = make(chan *UDPSession, acceptBacklog)
-	l.chSessionClosed = make(chan net.Addr)
 	l.die = make(chan struct{})
 	l.dataShards = dataShards
 	l.parityShards = parityShards

@@ -85,7 +85,7 @@ func main() {
 		cli.StringFlag{
 			Name:  "remoteaddr, r",
 			Value: "vps:29900",
-			Usage: `kcp server address, eg: "IP:29900" a for single port, "IP:minport-maxport" for port range`,
+			Usage: `kcp server address, e.g. "host:29900" for a single port or "host:minport-maxport" for a port range`,
 		},
 		cli.StringFlag{
 			Name:   "key",
@@ -301,6 +301,9 @@ func main() {
 
 		if config.Conn <= 0 || config.Conn > 65535 {
 			log.Fatal("conn must be between 1 and 65535")
+		}
+		if _, err := parseRemoteAddress(config.RemoteAddr); err != nil {
+			return err
 		}
 		checkError(validateExpiry(config.AutoExpire, config.ScavengeTTL))
 		checkError(std.ValidateSockBuf(config.SockBuf))

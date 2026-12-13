@@ -1,4 +1,17 @@
-#!/bin/bash
-# Full Go package import paths
-CLIENT_SRC="github.com/smithwhere/kcptun/client"
-SERVER_SRC="github.com/smithwhere/kcptun/server"
+#!/usr/bin/env bash
+# Build a native pair. Cross builds require a matching CC and target libc.
+set -euo pipefail
+cd "$(dirname "$0")"
+export CGO_ENABLED=1
+goos=$(go env GOOS)
+goarch=$(go env GOARCH)
+suffix=""
+if [[ "$goos" == windows ]]; then
+    suffix=".exe"
+fi
+out="build/cgo/$goos-$goarch"
+mkdir -p "$out"
+ldflags="-X main.VERSION=$(date -u +%Y%m%d) -s -w"
+for role in client server; do
+    go build -mod=vendor -trimpath -ldflags "$ldflags" -o "$out/$role$suffix" "./$role"
+done

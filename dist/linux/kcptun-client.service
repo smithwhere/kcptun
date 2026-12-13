@@ -1,5 +1,6 @@
 [Unit]
-Description=kcptun
+Description=kcptun client
+ConditionPathExists=/etc/kcptun-client.json
 
 Wants=network.target
 After=syslog.target network-online.target
@@ -7,7 +8,6 @@ After=syslog.target network-online.target
 [Service]
 Type=simple
 Environment="GOGC=20"
-Environment="GOEXPERIMENT=greenteagc"
 ExecStart=/usr/bin/kcptun-client -c /etc/kcptun-client.json
 Restart=on-failure
 RestartSec=10

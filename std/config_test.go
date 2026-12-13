@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -120,6 +121,80 @@ func TestParseJSONConfigMissingFile(t *testing.T) {
 	err := ParseJSONConfig(cfg, "/nonexistent/path/config.json")
 	if err == nil {
 		t.Error("ParseJSONConfig should fail for missing file")
+	}
+}
+
+func TestParseJSONConfigRequiresObject(t *testing.T) {
+	for _, input := range []string{" \tnull\r\n", "[]", `"example-secret"`, "true", "42"} {
+		path := t.TempDir() + "/config.json"
+		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		config := BaseConfig{MTU: 1350}
+		err := ParseJSONConfig(&config, path)
+		if err == nil || !strings.Contains(err.Error(), "expected an object") || strings.Contains(err.Error(), "example-secret") {
+			t.Fatalf("unexpected error for non-object config: %v", err)
+		}
+		if config.MTU != 1350 {
+			t.Fatal("non-object config changed defaults")
+		}
+	}
+}
+
+func TestParseJSONConfigRejectsInvalidUTF8(t *testing.T) {
+	for _, input := range []string{
+		"{\"mtu\":1400,\"key\":\"example-secret\xff\"}",
+		"{\"key\":\"example-secret\",\"unknown\":\"\xe2\x82\"}",
+		"{\"key\":\"example-secret\",\"\x80\":true}",
+	} {
+		path := t.TempDir() + "/config.json"
+		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		config := BaseConfig{MTU: 1350}
+		err := ParseJSONConfig(&config, path)
+		if err == nil || !strings.Contains(err.Error(), "invalid UTF-8") || strings.Contains(err.Error(), "example-secret") {
+			t.Fatalf("unexpected error for invalid UTF-8: %v", err)
+		}
+		if config.MTU != 1350 || config.Key != "" {
+			t.Fatal("invalid UTF-8 config partially applied")
+		}
+	}
+}
+
+func TestParseJSONConfigPreservesUnicodeAndDefaults(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	key := strings.Repeat("测试🔑", 1024) + "\ufffd"
+	input := " \n\t" + `{"unknown":{"future":true},"key":"` + key + `","mtu":1400}` + "\r\n"
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config := BaseConfig{Mode: "fast", MTU: 1350}
+	if err := ParseJSONConfig(&config, path); err != nil {
+		t.Fatal(err)
+	}
+	if config.Key != key || config.Mode != "fast" || config.MTU != 1400 {
+		t.Fatal("valid Unicode or configuration overrides did not round-trip")
+	}
+}
+
+func TestParseJSONConfigUTF8BOM(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	const bom = "\xef\xbb\xbf"
+	const doc = `{"key":"` + bom + `测试"}`
+	for _, prefix := range []string{bom, bom + bom, " " + bom} {
+		if err := os.WriteFile(path, []byte(prefix+doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg BaseConfig
+		err := ParseJSONConfig(&cfg, path)
+		if prefix == bom {
+			if err != nil || cfg.Key != bom+"测试" {
+				t.Fatalf("failed to strip only the initial BOM: %v", err)
+			}
+		} else if err == nil {
+			t.Fatal("accepted duplicate or misplaced BOM")
+		}
 	}
 }
 

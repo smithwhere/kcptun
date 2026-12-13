@@ -1,0 +1,66 @@
+name: Linux package checks
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/packaging.yml'
+      - 'dist/linux/**'
+      - 'dist/*.json.example'
+      - 'go.mod'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Export tracked sources
+        run: git archive --format=tar -o "$RUNNER_TEMP/source.tar" HEAD
+      - name: Build Debian package and check its contents
+        run: |
+          # Keep the manual pages required by the build tools' alternatives.
+          docker run --rm -i -v "$RUNNER_TEMP/source.tar:/source.tar:ro" debian:trixie bash -euo pipefail <<'SCRIPT'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends build-essential debhelper golang-go
+          mkdir /tmp/source
+          cd /tmp/source
+          tar -xf /source.tar
+          cp -a dist/linux/debian .
+          GOPROXY=off dpkg-buildpackage -b -us -uc
+          dpkg-deb -x ../kcptun_*.deb /tmp/package
+          cd /tmp/package
+          for role in client server; do
+            "usr/bin/kcptun-$role" --version
+            unit=$(find . -name "kcptun-$role.service" -print -quit)
+            grep -Fx "ExecStart=/usr/bin/kcptun-$role -c /etc/kcptun-$role.json" "$unit"
+          done
+          test -s usr/share/doc/kcptun/examples/local.json.example
+          test -s usr/share/doc/kcptun/examples/server.json.example
+          SCRIPT
+      - name: Build RPM packages and check their contents
+        run: |
+          docker run --rm -i -v "$RUNNER_TEMP/source.tar:/source.tar:ro" fedora:43 bash -euo pipefail <<'SCRIPT'
+          dnf install -y --setopt=install_weak_deps=False rpm-build systemd-rpm-macros golang tar gzip
+          mkdir /tmp/source
+          cd /tmp/source
+          tar -xf /source.tar
+          spec=dist/linux/kcptun.spec.rpm
+          version=$(rpmspec -q --srpm --qf '%{VERSION}' "$spec")
+          sources=$(rpm --eval '%{_sourcedir}')
+          mkdir -p "$sources"
+          tar --transform "s,^,kcptun-$version/," -czf "$sources/kcptun-$version.tar.gz" .
+          GOPROXY=off rpmbuild -bb "$spec"
+          for role in client server; do
+            rpm -qlp "$(rpm --eval '%{_rpmdir}')"/*/kcptun-"$role"-*.rpm > "/tmp/$role.files"
+            grep -Fx "/usr/bin/kcptun-$role" "/tmp/$role.files"
+            grep -Fx "/etc/kcptun/$role.json" "/tmp/$role.files"
+            grep -Fx "/usr/lib/systemd/system/kcptun-$role.service" "/tmp/$role.files"
+          done
+          SCRIPT

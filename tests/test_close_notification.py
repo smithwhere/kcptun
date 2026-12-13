@@ -29,7 +29,8 @@ def free_port(kind):
 
 
 class CloseNotificationTests(unittest.TestCase):
-    def round_trip(self, smuxver, closewait=None, qpp=False, after_fin=False, request_fin=False):
+    def round_trip(self, smuxver, closewait=None, qpp=False, after_fin=False, request_fin=False,
+                   examples=False):
         processes = []
         peer = None
         results = {}
@@ -74,13 +75,21 @@ class CloseNotificationTests(unittest.TestCase):
                 local_port = free_port(socket.SOCK_STREAM)
                 common = {'key': 'public-local-regression-test', 'crypt': 'none',
                           'nocomp': True, 'quiet': True, 'smuxver': smuxver, 'qpp': qpp}
-                server = dict(common, listen=f'127.0.0.1:{udp_port}',
+                if qpp:
+                    common['key'] = 'public-loopback-test-only-' * 10
+                if examples:
+                    dist = Path(__file__).resolve().parents[1] / 'dist'
+                    server = json.loads((dist / 'server.json.example').read_text(encoding='utf-8'))
+                    client = json.loads((dist / 'local.json.example').read_text(encoding='utf-8'))
+                else:
+                    server, client = common.copy(), common.copy()
+                server.update(listen=f'127.0.0.1:{udp_port}',
                               target=f'127.0.0.1:{target.getsockname()[1]}')
                 if closewait is not None:
                     server['closewait'] = closewait
-                client = dict(common, localaddr=f'127.0.0.1:{local_port}',
+                client.update(localaddr=f'127.0.0.1:{local_port}',
                               remoteaddr=f'127.0.0.1:{udp_port}')
-                with (root / 'process.log').open('w+') as log:
+                with (root / 'process.log').open('w+', encoding='utf-8') as log:
                     try:
                         for role, binary, config in [('server', args.server, server),
                                                      ('client', args.client, client)]:
@@ -149,6 +158,15 @@ class CloseNotificationTests(unittest.TestCase):
                                     process.wait()
                         worker.join(1)
                         log.flush()
+                    if examples:
+                        log.seek(0)
+                        output = log.read()
+                        self.assertNotIn('QPP Warning', output)
+                        self.assertNotIn('WARNING: scavengettl', output)
+                        self.assertNotIn('\ufffd', output)
+
+    def test_packaged_examples_can_exchange_data(self):
+        self.round_trip(2, examples=True)
 
     def test_omitted_closewait_forwards_complete_response_without_delay(self):
         for smuxver in (1, 2):

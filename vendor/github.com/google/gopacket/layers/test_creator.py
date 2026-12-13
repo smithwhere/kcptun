@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 # Copyright 2012 Google, Inc. All rights reserved.
 
 """TestCreator creates test templates from pcap files."""
@@ -30,7 +30,7 @@ class Packet(object):
       if m is None: continue
       for hexpart in m.group(1).split():
         packet_bytes.append(base64.b16decode(hexpart.upper()))
-    return ''.join(packet_bytes)
+    return b''.join(packet_bytes)
 
   def Test(self, name, link_type):
     """Yields a test using this packet, as a set of lines."""
@@ -38,10 +38,10 @@ class Packet(object):
     for line in self.packet_lines:
       yield '//   ' + line
     yield 'var testPacket%s = []byte{' % name
-    data = list(self.data)
+    data = bytearray(self.data)
     while data:
       linebytes, data = data[:16], data[16:]
-      yield ''.join(['\t'] + ['0x%02x, ' % ord(c) for c in linebytes])
+      yield ''.join(['\t'] + ['0x%02x, ' % c for c in linebytes])
     yield '}'
     yield 'func TestPacket%s(t *testing.T) {' % name
     yield '\tp := gopacket.NewPacket(testPacket%s, LinkType%s, gopacket.Default)' % (name, link_type)
@@ -61,13 +61,15 @@ class Packet(object):
 def GetTcpdumpOutput(filename):
   """Runs tcpdump on the given file, returning output as string."""
   return subprocess.check_output(
-      ['tcpdump', '-XX', '-s', '0', '-n', '-r', filename])
+      ['tcpdump', '-XX', '-s', '0', '-n', '-r', filename]).decode('utf-8')
 
 
 def TcpdumpOutputToPackets(output):
   """Reads a pcap file with TCPDump, yielding Packet objects."""
   pdata = []
   for line in output.splitlines():
+    if not line:
+      continue
     if line[0] not in string.whitespace and pdata:
       yield Packet(pdata)
       pdata = []
@@ -88,7 +90,7 @@ def main():
 
   parser = argparse.ArgumentParser(formatter_class=CustomHelpFormatter)
   parser.add_argument('--link_type', default='Ethernet', help='the link type (default: %(default)s)')
-  parser.add_argument('--name', default='Packet%d', help='the layer type, must have "%d" inside it')
+  parser.add_argument('--name', default='Packet%d', help='the layer type, must have "%%d" inside it')
   parser.add_argument('files', metavar='file.pcap', type=str, nargs='+', help='the files to process')
 
   args = parser.parse_args()
@@ -96,8 +98,8 @@ def main():
   for arg in args.files:
     for path in glob.glob(arg):
       for i, packet in enumerate(TcpdumpOutputToPackets(GetTcpdumpOutput(path))):
-        print '\n'.join(packet.Test(
-          args.name % i, args.link_type))
+        print('\n'.join(packet.Test(
+          args.name % i, args.link_type)))
 
 if __name__ == '__main__':
     main()

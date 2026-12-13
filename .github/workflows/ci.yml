@@ -49,7 +49,11 @@ jobs:
             grep -q "^--- PASS: $name " "$RUNNER_TEMP/tcpraw.log"
           done
       - name: Static analysis
-        run: go vet -mod=vendor ./...
+        run: |
+          go vet -mod=vendor ./... ./vendor/github.com/xtaci/... ./vendor/github.com/coreos/go-iptables/iptables
+          go build -mod=vendor ./vendor/...
+          for script in build-release*.sh dist/freebsd/*.rc.conf; do bash -n "$script"; done
+          python3 vendor/github.com/google/gopacket/layers/test_creator.py --help >/dev/null
       - name: Build integration-test binaries
         run: |
           go build -mod=vendor -o /tmp/kcptun-audit-client ./client
@@ -58,3 +62,18 @@ jobs:
         run: python3 tests/test_invalid_config.py --client /tmp/kcptun-audit-client --server /tmp/kcptun-audit-server
       - name: TCP EOF and QPP integration tests
         run: python3 tests/test_close_notification.py --client /tmp/kcptun-audit-client --server /tmp/kcptun-audit-server
+      - name: Verify native builds and service definitions
+        run: |
+          ./build-release-cgo.sh
+          for role in client server; do
+            "build/cgo/linux-amd64/$role" --version
+            # Validate the exact units with only the executable path redirected.
+            sed 's|/usr/bin/kcptun-|/tmp/kcptun-audit-|g' "dist/linux/kcptun-$role.service" > "$RUNNER_TEMP/kcptun-$role.service"
+          done
+          systemd-analyze verify --man=no "$RUNNER_TEMP"/kcptun-*.service
+      - name: Test the local container without publishing
+        run: |
+          docker build -t kcptun-test .
+          for role in client server; do
+            docker run --rm --network=none kcptun-test "/bin/$role" --version
+          done

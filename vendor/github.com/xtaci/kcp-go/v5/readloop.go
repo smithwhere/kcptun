@@ -85,10 +85,22 @@ func (s *UDPSession) defaultReadLoop() {
 	}
 }
 
-// defaultReadLoop is the standard procedure for reading and accepting connections on a listener
+// A borrowed socket may still serve sessions already accepted by the caller.
+// Stop issuing new reads when those sessions are gone. The owner controls
+// interruption of any ReadFrom already in progress on the borrowed socket.
+func (l *Listener) monitorStopped() bool {
+	if l.ownConn || !l.isClosed() {
+		return false
+	}
+	l.sessionLock.RLock()
+	defer l.sessionLock.RUnlock()
+	return len(l.sessions) == 0
+}
+
+// defaultMonitor reads and accepts connections on a listener.
 func (l *Listener) defaultMonitor() {
 	buf := make([]byte, mtuLimit)
-	for {
+	for !l.monitorStopped() {
 		n, from, err := l.conn.ReadFrom(buf)
 		if err != nil {
 			l.notifyReadError(errors.WithStack(err))

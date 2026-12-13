@@ -95,6 +95,19 @@ func appendSnmpRecord(name string, header, row []string) error {
 		if !slices.Equal(existing, header) {
 			return fmt.Errorf("%s: %w", name, errSnmpHeader)
 		}
+
+		// A valid CSV may end without a newline. Check only the final byte
+		// after validating the header so legacy files remain untouched.
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], stat.Size()-1); err != nil {
+			return fmt.Errorf("read SNMP file tail %s: %w", name, err)
+		}
+		if last[0] != '\n' {
+			// A zero-field record buffers just the missing line terminator.
+			if err := w.Write(nil); err != nil {
+				return err
+			}
+		}
 	}
 	if err := w.Write(row); err != nil {
 		return err

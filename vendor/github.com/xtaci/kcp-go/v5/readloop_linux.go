@@ -171,7 +171,7 @@ func (l *Listener) monitor() {
 	msgs := newReadBatch(l.conn)
 	var drops recvDropCounter
 
-	for {
+	for !l.monitorStopped() {
 		count, err := batchConn.ReadBatch(msgs, 0)
 		if err != nil {
 			l.notifyReadError(errors.WithStack(err))

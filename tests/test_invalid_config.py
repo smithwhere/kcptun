@@ -44,6 +44,31 @@ class InvalidConfigTests(unittest.TestCase):
                 self.assertIn(parameter.lower(), result.stdout.lower(), result.stdout)
                 self.assertNotIn('listening on:', result.stdout, result.stdout)
 
+    def test_malformed_tunnel_addresses_fail_before_listening(self):
+        for binary, setting in ((args.client, 'remoteaddr'), (args.server, 'listen')):
+            for address in ('127.0.0.1:70000', '127.0.0.1:3000-2000',
+                            '[::1:29900', 'bad host:29900'):
+                with self.subTest(setting=setting, address=address):
+                    self.assert_rejected(binary, {setting: address}, setting)
+        self.assert_rejected(args.client, {'remoteaddr': ':29900'}, 'remoteaddr')
+
+    def test_invalid_config_bytes_fail_before_listening(self):
+        for binary in (args.server, args.client):
+            for data, reason in ((b'null', 'expected an object'), (b'[]', 'expected an object'),
+                                 (b'{"key":"private\xff"}', 'invalid UTF-8')):
+                with self.subTest(binary=binary, reason=reason), tempfile.TemporaryDirectory() as d:
+                    path = Path(d) / 'config.json'
+                    path.write_bytes(data)
+                    address = '--localaddr=127.0.0.1:0' if binary == args.client else '--listen=127.0.0.1:29900'
+                    result = subprocess.run([str(binary.resolve()), address, '-c', str(path)],
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            encoding='utf-8', timeout=2)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(reason, result.stdout)
+                    self.assertNotIn('private', result.stdout)
+                    self.assertNotIn('listening on:', result.stdout)
+                    self.assertNotIn('panic:', result.stdout)
+
     def test_both_endpoints_reject_bad_fec(self):
         for binary in (args.client, args.server):
             for data, parity in ((-1, 3), (10, -1), (256, 1), (2147483648, 2147483648)):
