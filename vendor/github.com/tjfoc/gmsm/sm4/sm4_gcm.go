@@ -17,6 +17,7 @@ writed by Zhiwei Yan, 2020 Oct
 package sm4
 
 import (
+	"encoding/binary"
 	"errors"
 	"strconv"
 )
@@ -160,21 +161,10 @@ func GHASH(H []byte,A []byte,C []byte) (X[]byte){
 	copy(X[(m+n)*BlockSize:(m+n)*BlockSize+BlockSize],multiplication( addition(X[(m+n-1)*BlockSize:(m+n-1)*BlockSize+BlockSize],Cn),H))
 
 	//i=m+n+1
-	var lenAB []byte
-	calculateLenToBytes :=func(len int) []byte{
-		data:=make([]byte,8)
-		data[0]=byte((len>>56)&0xff)
-		data[1]=byte((len>>48)&0xff)
-		data[2]=byte((len>>40)&0xff)
-		data[3]=byte((len>>32)&0xff)
-		data[4]=byte((len>>24)&0xff)
-		data[5]=byte((len>>16)&0xff)
-		data[6]=byte((len>>8)&0xff)
-		data[7]=byte((len>>0)&0xff)
-		return data
-	}
-	lenAB=append(lenAB,calculateLenToBytes(len(A))...)
-	lenAB=append(lenAB,calculateLenToBytes(len(C))...)
+	var lengths [16]byte
+	binary.BigEndian.PutUint64(lengths[:8], uint64(len(A)))
+	binary.BigEndian.PutUint64(lengths[8:], uint64(len(C)))
+	lenAB := lengths[:]
 	copy(X[(m+n+1)*BlockSize:(m+n+1)*BlockSize+BlockSize],multiplication(addition(X[(m+n)*BlockSize:(m+n)*BlockSize+BlockSize],lenAB),H))
 	return  X[(m+n+1)*BlockSize:(m+n+1)*BlockSize+BlockSize]
 }
