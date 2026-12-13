@@ -1,7 +1,9 @@
 package std
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"math"
 	"net"
 	"runtime"
@@ -10,6 +12,20 @@ import (
 	"syscall"
 	"testing"
 )
+
+// Tests capturing the process-wide logger must not run in parallel.
+func captureSocketBufferLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	writer, flags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetFlags(flags)
+		log.SetOutput(writer)
+	})
+	return &buf
+}
 
 func TestValidateSockBuf(t *testing.T) {
 	for _, n := range []int{1, 4 << 20, DefaultClientSockBuf, math.MaxInt32} {
@@ -83,24 +99,37 @@ func TestSocketBufferResourceLimit(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		limit = syscall.Errno(10055)
 	}
-	for _, tc := range []struct{ secondErr, want error }{
-		{nil, nil}, {limit, nil}, {net.ErrClosed, net.ErrClosed},
-	} {
-		calls := 0
-		err := setSocketBuffer("SetReadBuffer", func(n int) error {
-			calls++
-			switch {
-			case calls == 1 && n == 8<<20:
-				return &net.OpError{Op: "setsockopt", Err: limit}
-			case calls == 2 && n == 4<<20:
-				return tc.secondErr
-			default:
-				t.Fatalf("unexpected attempt %d for %d bytes", calls, n)
-				return nil
+	buf := captureSocketBufferLog(t)
+	for _, name := range []string{"SetReadBuffer", "SetWriteBuffer"} {
+		prefix := "warning: " + name + " requested=8388608, "
+		for _, tc := range []struct {
+			secondErr, want error
+			wantLog         string
+		}{
+			{nil, nil, prefix + "accepted fallback=4194304 bytes\n"},
+			{limit, nil, prefix + "retaining existing buffer: " + limit.Error() + "\n"},
+			{net.ErrClosed, net.ErrClosed, ""},
+		} {
+			buf.Reset()
+			calls := 0
+			err := setSocketBuffer(name, func(n int) error {
+				calls++
+				switch {
+				case calls == 1 && n == 8<<20:
+					return &net.OpError{Op: "setsockopt", Err: limit}
+				case calls == 2 && n == 4<<20:
+					return tc.secondErr
+				default:
+					t.Fatalf("unexpected attempt %d for %d bytes", calls, n)
+					return nil
+				}
+			}, DefaultClientSockBuf)
+			if calls != 2 || !errors.Is(err, tc.want) {
+				t.Fatalf("%s fallback error %v: got %v after %d attempts", name, tc.secondErr, err, calls)
 			}
-		}, DefaultClientSockBuf)
-		if calls != 2 || !errors.Is(err, tc.want) {
-			t.Fatalf("fallback error %v: got %v after %d attempts", tc.secondErr, err, calls)
+			if got := buf.String(); got != tc.wantLog {
+				t.Errorf("%s fallback log %q, want %q", name, got, tc.wantLog)
+			}
 		}
 	}
 }
