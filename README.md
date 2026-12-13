@@ -360,6 +360,10 @@ Without pacing, KCP may send data in large bursts (micro-bursts). These sudden s
 
 Use `--ratelimit <value>` to set the maximum outgoing speed (in bytes per second) for a single KCP connection.
 
+The limiter charges the actual bytes of each outgoing datagram, including
+FEC parity and duplicate packets. Large groups are sent in order in batches
+of up to 64 datagrams (at most 96,000 bytes). A datagram always stays intact.
+
 The supported range is `0` (unlimited) through `4294967295` bytes/second. Out-of-range positive values are rejected instead of silently wrapping. When `--pprof` is enabled, profiling is available only at `127.0.0.1:6060`; use a secure tunnel if remote diagnostics are required.
 - Example: `--ratelimit 1048576` limits the speed to 1MB/s.
 - Default: `0` (unlimited).

@@ -1,26 +1,17 @@
 package std
 
 import (
-	"bytes"
 	"errors"
-	"log"
 	"math"
 	"net"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
 	kcp "github.com/xtaci/kcp-go/v5"
 )
-
-func captureSocketBufferLog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var buf bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(old) })
-	return &buf
-}
 
 func TestSocketBufferUDPReadback(t *testing.T) {
 	lis, err := kcp.ListenWithOptions("127.0.0.1:0", nil, 0, 0)
@@ -35,14 +26,24 @@ func TestSocketBufferUDPReadback(t *testing.T) {
 	defer session.Close()
 
 	buf := captureSocketBufferLog(t)
-	readback := regexp.MustCompile(`requested=8388608 SO_RCVBUF=[1-9][0-9]* SO_SNDBUF=[1-9][0-9]*`)
+	readback := regexp.MustCompile(`requested=8388608 SO_RCVBUF=([1-9][0-9]*) SO_SNDBUF=([1-9][0-9]*)`)
 	for _, socket := range []socketBufferTarget{lis, session} {
 		buf.Reset()
 		if err := ConfigureSocketBuffers(socket, DefaultClientSockBuf); err != nil {
 			t.Fatal(err)
 		}
-		if !readback.MatchString(buf.String()) {
+		match := readback.FindStringSubmatch(buf.String())
+		if match == nil {
 			t.Fatalf("%T missing kernel buffer sizes: %s", socket, buf)
+		}
+		if os.Getenv("KCPTUN_REQUIRE_DEFAULT_SOCKBUF") == "1" {
+			for _, value := range match[1:] {
+				raw, err := strconv.Atoi(value)
+				if err != nil || raw/2 < DefaultClientSockBuf {
+					t.Fatalf("%T did not receive the requested buffers: %s", socket, buf)
+				}
+			}
+			t.Logf("%T %s", socket, match[0])
 		}
 	}
 }

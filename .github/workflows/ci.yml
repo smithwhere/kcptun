@@ -18,10 +18,36 @@ jobs:
         with:
           go-version: '1.24.13'
           cache: true
+      - name: Allow the default UDP buffer size on the disposable runner
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          # Only raise low ceilings. Never change socket defaults or sysctl files.
+          for key in net.core.rmem_max net.core.wmem_max; do
+            if (( $(sysctl -n "$key") < 8388608 )); then
+              sudo -n sysctl -w "$key=8388608"
+            fi
+            test "$(sysctl -n "$key")" -ge 8388608
+          done
+          echo 'KCPTUN_REQUIRE_DEFAULT_SOCKBUF=1' >> "$GITHUB_ENV"
       - name: Unit tests with race detector
         run: go test -v -race -mod=vendor -timeout 120s ./...
       - name: Vendored transport tests with race detector
-        run: go test -v -race -mod=vendor -timeout 120s ./vendor/github.com/xtaci/kcp-go/v5 ./vendor/github.com/xtaci/smux ./vendor/github.com/xtaci/tcpraw ./vendor/github.com/coreos/go-iptables/iptables
+        run: go test -v -race -mod=vendor -timeout 120s ./vendor/github.com/xtaci/kcp-go/v5 ./vendor/github.com/xtaci/smux ./vendor/github.com/coreos/go-iptables/iptables
+      - name: Run tcpraw tests on isolated loopback with race detector
+        shell: bash
+        run: |
+          go test -c -race -mod=vendor -o "$RUNNER_TEMP/tcpraw.test" ./vendor/github.com/xtaci/tcpraw
+          # Match the race binary's libc and expose only loopback to the tests.
+          . /etc/os-release
+          docker run --rm --network=none --read-only --cap-drop=ALL --cap-add=NET_RAW \
+            --security-opt=no-new-privileges \
+            --mount "type=bind,source=$RUNNER_TEMP/tcpraw.test,target=/tcpraw.test,readonly" \
+            --entrypoint /tcpraw.test "ubuntu:$VERSION_ID" -test.v -test.timeout=120s \
+            | tee "$RUNNER_TEMP/tcpraw.log"
+          for name in TestDialFailureDoesNotLeakRawSocket TestWriteToReturnsRawSocketFailure; do
+            grep -q "^--- PASS: $name " "$RUNNER_TEMP/tcpraw.log"
+          done
       - name: Static analysis
         run: go vet -mod=vendor ./...
       - name: Build integration-test binaries

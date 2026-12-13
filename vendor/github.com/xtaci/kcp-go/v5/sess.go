@@ -638,8 +638,6 @@ func (s *UDPSession) postProcess() {
 	txqueue := make([]ipv4.Message, 0, devBacklog)
 	chDie := s.die
 
-	ctx := context.Background()
-	bytesToSend := 0
 	for {
 		select {
 		case req := <-s.chPostProcessing: // dequeue from post processing
@@ -698,7 +696,6 @@ func (s *UDPSession) postProcess() {
 
 			// original copy, move buf to txqueue directly
 			msg.Buffers = [][]byte{buf}
-			bytesToSend += len(buf)
 			txqueue = append(txqueue, msg)
 
 			// dup copies for testing if set
@@ -706,7 +703,6 @@ func (s *UDPSession) postProcess() {
 				bts := defaultBufferPool.Get()[:len(buf)]
 				copy(bts, buf)
 				msg.Buffers = [][]byte{bts}
-				bytesToSend += len(bts)
 				txqueue = append(txqueue, msg)
 			}
 
@@ -715,27 +711,18 @@ func (s *UDPSession) postProcess() {
 				bts := defaultBufferPool.Get()[:len(ecc[k])]
 				copy(bts, ecc[k])
 				msg.Buffers = [][]byte{bts}
-				bytesToSend += len(bts)
 				txqueue = append(txqueue, msg)
 			}
 
 			// transmit when chPostProcessing is empty or we've reached max batch size
 			if len(s.chPostProcessing) == 0 || len(txqueue) >= maxBatchSize {
-				if limiter, ok := s.rateLimiter.Load().(*rate.Limiter); ok {
-					err := limiter.WaitN(ctx, bytesToSend)
-					if err != nil {
-						panic(err)
-					}
-				}
-				s.tx(txqueue)
-				s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
+				s.transmitQueue(txqueue)
 				// recycle
 				for k := range txqueue {
 					defaultBufferPool.Put(txqueue[k].Buffers[0])
 					txqueue[k].Buffers = nil
 				}
 				txqueue = txqueue[:0]
-				bytesToSend = 0
 			}
 
 			// re-enable die channel
@@ -749,6 +736,28 @@ func (s *UDPSession) postProcess() {
 			}
 			return
 		}
+	}
+}
+
+// A single request can add multiple duplicates and FEC shards before the
+// flush check. Each wire datagram is at most mtuLimit bytes, so sending at
+// most maxBatchSize whole datagrams fits the burst set by SetRateLimit.
+func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
+	for len(queue) > 0 && s.socketWriteError.Load() == nil {
+		batch := queue[:min(len(queue), maxBatchSize)]
+		bytesToSend := 0
+		for i := range batch {
+			bytesToSend += len(batch[i].Buffers[0])
+		}
+		if limiter, ok := s.rateLimiter.Load().(*rate.Limiter); ok {
+			if err := limiter.WaitN(context.Background(), bytesToSend); err != nil {
+				s.notifyWriteError(errors.Wrap(err, "KCP rate limit"))
+				return
+			}
+		}
+		s.tx(batch)
+		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
+		queue = queue[len(batch):]
 	}
 }
 
