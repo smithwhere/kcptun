@@ -15,7 +15,7 @@ args = parser.parse_args()
 
 
 class InvalidConfigTests(unittest.TestCase):
-    def assert_rejected(self, binary, settings, parameter):
+    def assert_rejected(self, binary, settings, parameter, *, overflow_field=None):
         for source in ('cli', 'json'):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
                 # Loopback and ephemeral TCP ports avoid touching existing services.
@@ -41,7 +41,18 @@ class InvalidConfigTests(unittest.TestCase):
                     self.fail(f'invalid {parameter} was accepted; process stayed running')
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertNotIn('panic:', result.stdout, result.stdout)
-                self.assertIn(parameter.lower(), result.stdout.lower(), result.stdout)
+                if overflow_field:
+                    # A 32-bit Go binary can reject the integer before validation.
+                    value = settings[overflow_field]
+                    if source == 'cli':
+                        overflow = f'"{value}" for flag -{overflow_field}: value out of range'
+                    else:
+                        overflow = (f'cannot unmarshal number {value} into Go struct field '
+                                    f'Config.{overflow_field} of type int')
+                    first = result.stdout.partition('\n')[0]
+                    self.assertTrue(first.endswith((parameter, overflow)), result.stdout)
+                else:
+                    self.assertIn(parameter.lower(), result.stdout.lower(), result.stdout)
                 self.assertNotIn('listening on:', result.stdout, result.stdout)
 
     def test_malformed_tunnel_addresses_fail_before_listening(self):
@@ -71,9 +82,15 @@ class InvalidConfigTests(unittest.TestCase):
 
     def test_both_endpoints_reject_bad_fec(self):
         for binary in (args.client, args.server):
-            for data, parity in ((-1, 3), (10, -1), (256, 1), (2147483648, 2147483648)):
+            for data, parity in ((-1, 3), (10, -1), (256, 1), (2147483647, 2147483647)):
                 with self.subTest(binary=binary, data=data, parity=parity):
                     self.assert_rejected(binary, {'datashard': data, 'parityshard': parity}, 'FEC')
+            for data, parity, field in ((2147483648, 2147483648, 'datashard'),
+                                        (1, 2147483648, 'parityshard')):
+                with self.subTest(binary=binary, data=data, parity=parity):
+                    self.assert_rejected(binary, {'datashard': data, 'parityshard': parity},
+                                         'FEC data and parity shard counts must total at most 256',
+                                         overflow_field=field)
 
     def test_both_endpoints_reject_rate_limit_overflow(self):
         for binary in (args.client, args.server):

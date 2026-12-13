@@ -4,7 +4,7 @@ kcptun builds offline with the versions in `go.mod` and the sources in
 `vendor/`. The copies are maintained for this application. They are not a
 drop-in SDK for unrelated programs.
 
-## golang.org/x/sys v0.40.0
+## golang.org/x/sys v0.51.0
 
 The Go vet diagnostics came from converting native return registers back to
 Go pointers. kcptun and its dependencies only need a subset of these bindings.
@@ -18,6 +18,12 @@ unused Windows wrappers for native certificate results, SID fields, PE
 resources, the process environment block and thread attribute allocation.
 The generated Windows wrappers and their input declarations must agree.
 Code that needs those APIs should use upstream x/sys in its own module.
+
+## golang.org/x/crypto v0.61.0
+
+The Loong64 Salsa20 Go declaration names the fourth parameter `counter`,
+matching the assembly operand at offset 24. The parameter still points to
+the same 16 bytes containing the nonce and block counter.
 
 ## Compatibility checks
 

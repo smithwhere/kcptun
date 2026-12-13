@@ -3,7 +3,7 @@ Section: net
 Priority: optional
 Maintainer: FULI <daniel820313@gmail.com>
 Uploaders: FULI <daniel820313@gmail.com>
-Build-Depends: debhelper-compat (= 13), golang-go (>= 2:1.24~)
+Build-Depends: debhelper-compat (= 13), golang-go (>= 2:1.26~)
 Standards-Version: 4.5.0
 Homepage: https://github.com/smithwhere/kcptun
 
