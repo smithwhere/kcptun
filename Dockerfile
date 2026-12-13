@@ -1,6 +1,4 @@
 FROM golang:1.25.4-alpine3.21 AS builder
-MAINTAINER xtaci <daniel820313@gmail.com>
-LABEL org.opencontainers.image.source=https://github.com/smithwhere/kcptun
 ENV GO111MODULE=on
 RUN apk add git
 WORKDIR /workspace
@@ -9,6 +7,8 @@ RUN CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-X main.VERSION=$(dat
 	CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-X main.VERSION=$(date -u +%Y%m%d) -s -w" -o /server ./server
 
 FROM alpine:3.18
+LABEL org.opencontainers.image.source="https://github.com/smithwhere/kcptun" \
+      org.opencontainers.image.authors="xtaci <daniel820313@gmail.com>"
 RUN apk add --no-cache iptables
 COPY --from=builder /client /bin
 COPY --from=builder /server /bin

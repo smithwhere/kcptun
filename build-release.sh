@@ -1,30 +1,29 @@
 #!/usr/bin/env bash
-# kcptun build-release.sh - Final Corrected Version
-
-# Exit immediately if a command exits with a non-zero status.
-set -e
+# Build the portable release archives from this checkout.
+set -euo pipefail
+cd "$(dirname "$0")"
 
 # --- Configuration ---
 # Target platforms for cross-compilation. Format: OS/ARCH/GOARM/GOMIPS
 # GOARM (5, 6, 7) and GOMIPS (softfloat) are included for specific architectures.
 TARGETS=(
-    "darwin/amd64//" 
+    "darwin/amd64//"
     "darwin/arm64//"
-    
+
     "freebsd/amd64//"
-    
-    "linux/386//" 
-    "linux/amd64//" 
+
+    "linux/386//"
+    "linux/amd64//"
     "linux/arm/5/"          # ARMv5
     "linux/arm/6/"          # ARMv6
     "linux/arm/7/"          # ARMv7
-    "linux/arm64//" 
+    "linux/arm64//"
     "linux/loong64//"
-    "linux/mips//softfloat" 
-    "linux/mipsle//softfloat" 
-    
-    "windows/386//" 
-    "windows/amd64//" 
+    "linux/mips//softfloat"
+    "linux/mipsle//softfloat"
+
+    "windows/386//"
+    "windows/amd64//"
     "windows/arm64//"
 )
 
@@ -34,6 +33,7 @@ SERVER_SRC="github.com/smithwhere/kcptun/server"
 
 # Build output directory
 BUILD_DIR="$(pwd)/build"
+archives=()
 
 # Version based on UTC date and linker flags
 VERSION=$(date -u +%Y%m%d)
@@ -42,9 +42,9 @@ LDFLAGS="-X main.VERSION=${VERSION} -s -w"
 # --- Tool Check ---
 # Determine the SHA checksum utility (sha256sum or shasum)
 if command -v sha256sum &> /dev/null; then
-    SUM_TOOL="sha256sum"
+    SUM_TOOL=(sha256sum)
 elif command -v shasum &> /dev/null; then
-    SUM_TOOL="shasum -a 256"
+    SUM_TOOL=(shasum -a 256)
 else
     echo "Error: Neither 'sha256sum' nor 'shasum' tool found."
     exit 1
@@ -68,9 +68,9 @@ export GO111MODULE=on
 get_suffix() {
     local arch=$1
     local goarm=$2
-    
+
     local suffix="${arch}"
-    if [ ! -z "${goarm}" ]; then
+    if [ -n "${goarm}" ]; then
         suffix="${arch}${goarm}" # Concatenate arch and GOARM (e.g., arm5)
     fi
     echo "${suffix}"
@@ -82,14 +82,15 @@ build_target() {
     local arch=$2
     local goarm=$3
     local gomips=$4
-    
+
     # Add .exe extension for Windows targets
     local ext=""
     if [ "${os}" == "windows" ]; then
         ext=".exe"
     fi
 
-    local suffix=$(get_suffix "${arch}" "${goarm}")
+    local suffix
+    suffix=$(get_suffix "${arch}" "${goarm}")
 
     local client_out="${BUILD_DIR}/client_${os}_${suffix}${ext}"
     local server_out="${BUILD_DIR}/server_${os}_${suffix}${ext}"
@@ -120,35 +121,28 @@ package_target() {
     local os=$1
     local arch=$2
     local goarm=$3
-    local gomips=$4
-
     # Determine file extension and suffix
     local ext=""
     if [ "${os}" == "windows" ]; then
         ext=".exe"
     fi
-    local suffix=$(get_suffix "${arch}" "${goarm}") 
+    local suffix
+    suffix=$(get_suffix "${arch}" "${goarm}")
 
     # Full filenames in the BUILD_DIR
     local client_bin="client_${os}_${suffix}${ext}"
     local server_bin="server_${os}_${suffix}${ext}"
-    
+
     # Archive name format: kcptun-os-suffix-VERSION.tar.gz
     local package_name="kcptun-${os}-${suffix}-${VERSION}"
     local archive_file="${package_name}.tar.gz"
 
     echo "--- Packaging ${package_name} ---"
 
-    # Create the tarball directly from the binaries (no intermediate directory inside the archive)
-    (
-        cd "${BUILD_DIR}" && \
-        tar -czf "${archive_file}" "${client_bin}" "${server_bin}"
-    )
-
-    if [ $? -ne 0 ]; then
-        echo "Error: Failed to create package ${archive_file}"
-        return 1
-    fi
+    (cd "${BUILD_DIR}" && tar -czf "${archive_file}" "${client_bin}" "${server_bin}") || return 1
+    archives+=("${archive_file}")
+    # Remove only this invocation's intermediate files.
+    rm -f -- "${BUILD_DIR}/${client_bin}" "${BUILD_DIR}/${server_bin}"
 }
 
 # --- Main Execution ---
@@ -162,18 +156,13 @@ for target in "${TARGETS[@]}"; do
     IFS='/' read -r OS ARCH GOARM GOMIPS <<< "$target"
 
     build_target "$OS" "$ARCH" "$GOARM" "$GOMIPS" || exit 1
-    package_target "$OS" "$ARCH" "$GOARM" "$GOMIPS" || exit 1
+    package_target "$OS" "$ARCH" "$GOARM" || exit 1
 done
 
-# 3. Clean up intermediate binaries (client_* and server_* files)
-echo "--- Cleaning intermediate binaries ---"
-find "${BUILD_DIR}" -type f -regex "${BUILD_DIR}/\(client\|server\)_.*" -delete
-
-# 4. Generate SHA256 checksums file
+# Checksum only the archives produced by this invocation.
 echo "--- Generating SHA256 Checksums ---"
-(cd "${BUILD_DIR}" && $SUM_TOOL *.tar.gz > SHA256SUMS)
+(cd "${BUILD_DIR}" && "${SUM_TOOL[@]}" "${archives[@]}" > SHA256SUMS)
 
-# 5. Output checksums to console 
 echo "--- SHA256SUMS Output ---"
 cat "${BUILD_DIR}/SHA256SUMS"
 echo "---"

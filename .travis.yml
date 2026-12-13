@@ -1,16 +1,8 @@
 language: go
 go:
-    - 1.13.x
-before_install:
-    - go get github.com/mattn/goveralls
-    - go get golang.org/x/tools/cmd/cover
-install:
-    - env GO111MODULE=on go get github.com/xtaci/kcptun/client
-    - env GO111MODULE=on go get github.com/xtaci/kcptun/server
-before_script:
+  - "1.24.13"
+install: skip
 script:
-    - cd $HOME/gopath/src/github.com/xtaci/kcptun/client
-    - env GO111MODULE=on $HOME/gopath/bin/goveralls -service=travis-ci
-    - cd $HOME/gopath/src/github.com/xtaci/kcptun/server
-    - env GO111MODULE=on $HOME/gopath/bin/goveralls -service=travis-ci
-    - exit 0
+  - go test -race -mod=vendor -timeout 120s ./...
+  - go vet -mod=vendor ./...
+  - go build -mod=vendor ./client ./server
