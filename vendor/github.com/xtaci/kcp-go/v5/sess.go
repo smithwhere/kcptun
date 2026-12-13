@@ -229,15 +229,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 			// copy the data to a new buffer, and reserve header space
 			copy(bts[sess.headerSize:], buf)
 
-			// delivery to post processing (non-blocking to avoid deadlock under lock)
-			select {
-			case sess.chPostProcessing <- sendRequest{bts, false}:
-			case <-sess.die:
-				return
-			default:
-				// drop and recycle to avoid blocking; KCP will retransmit if needed
-				defaultBufferPool.Put(bts)
-			}
+			sess.enqueuePostProcessing(sendRequest{bts, false})
 		}
 	})
 
@@ -550,7 +542,7 @@ func (s *UDPSession) SetNoDelay(nodelay, interval, resend, nc int) {
 	s.mu.Unlock()
 }
 
-// SetDSCP sets the 6bit DSCP field in IPv4 header, or 8bit Traffic Class in IPv6 header.
+// SetDSCP sets the six DSCP bits of IPv4 TOS or IPv6 Traffic Class.
 //
 // if the underlying connection has implemented `func SetDSCP(int) error`, SetDSCP() will invoke
 // this function instead.
@@ -573,7 +565,7 @@ func (s *UDPSession) SetDSCP(dscp int) error {
 		if err := ipv4.NewConn(nc).SetTOS(dscp << 2); err == nil {
 			succeed = true
 		}
-		if err := ipv6.NewConn(nc).SetTrafficClass(dscp); err == nil {
+		if err := ipv6.NewConn(nc).SetTrafficClass(dscp << 2); err == nil {
 			succeed = true
 		}
 
@@ -878,17 +870,21 @@ func (s *UDPSession) SendOOB(data []byte) error {
 
 	// Enqueue the packet for post-processing.
 	// Performs OOB framing, encryption, and transmission, bypassing FEC and KCP.
+	return errors.WithStack(s.enqueuePostProcessing(sendRequest{buf, true}))
+}
+
+// Both callers hold s.mu, so delivery must never block. KCP can retransmit
+// dropped data and OOB delivery remains best effort.
+func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	select {
-	case s.chPostProcessing <- sendRequest{buf, true}:
+	case s.chPostProcessing <- req:
 		return nil
 	case <-s.die:
-		// Session is closing.
-		defaultBufferPool.Put(buf)
-		return errors.WithStack(io.ErrClosedPipe)
+		defaultBufferPool.Put(req.buffer)
+		return io.ErrClosedPipe
 	default:
-		// Drop silently to avoid blocking the sender.
-		// OOB delivery is best-effort by design.
-		defaultBufferPool.Put(buf)
+		atomic.AddUint64(&DefaultSnmp.PostQueueDrops, 1)
+		defaultBufferPool.Put(req.buffer)
 		return nil
 	}
 }
@@ -1244,7 +1240,7 @@ func (l *Listener) SetWriteBuffer(bytes int) error {
 	return errInvalidOperation
 }
 
-// SetDSCP sets the 6bit DSCP field in IPv4 header, or 8bit Traffic Class in IPv6 header.
+// SetDSCP sets the six DSCP bits of IPv4 TOS or IPv6 Traffic Class.
 //
 // if the underlying connection has implemented `func SetDSCP(int) error`, SetDSCP() will invoke
 // this function instead.
@@ -1264,7 +1260,7 @@ func (l *Listener) SetDSCP(dscp int) error {
 		succeed = true
 	}
 
-	if err := ipv6.NewConn(conn).SetTrafficClass(dscp); err == nil {
+	if err := ipv6.NewConn(conn).SetTrafficClass(dscp << 2); err == nil {
 		succeed = true
 	}
 
@@ -1436,13 +1432,15 @@ func DialWithOptions(raddr string, block BlockCrypt, dataShards, parityShards in
 		network = "udp"
 	}
 
+	var convid uint32
+	if err := binary.Read(rand.Reader, binary.LittleEndian, &convid); err != nil {
+		return nil, errors.Wrap(err, "generate KCP conversation ID")
+	}
 	conn, err := net.ListenUDP(network, nil)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 
-	var convid uint32
-	binary.Read(rand.Reader, binary.LittleEndian, &convid)
 	return newUDPSession(convid, dataShards, parityShards, nil, conn, true, udpaddr, block), nil
 }
 
@@ -1459,7 +1457,9 @@ func NewConn3(convid uint32, raddr net.Addr, block BlockCrypt, dataShards, parit
 // NewConn2 establishes a session and talks KCP protocol over a packet connection.
 func NewConn2(raddr net.Addr, block BlockCrypt, dataShards, parityShards int, conn net.PacketConn) (*UDPSession, error) {
 	var convid uint32
-	binary.Read(rand.Reader, binary.LittleEndian, &convid)
+	if err := binary.Read(rand.Reader, binary.LittleEndian, &convid); err != nil {
+		return nil, errors.Wrap(err, "generate KCP conversation ID")
+	}
 	return NewConn3(convid, raddr, block, dataShards, parityShards, conn)
 }
 

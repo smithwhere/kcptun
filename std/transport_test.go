@@ -6,6 +6,14 @@ import (
 	"github.com/xtaci/kcp-go/v5"
 )
 
+func TestValidateDSCP(t *testing.T) {
+	for _, dscp := range []int{-1, 0, 46, 63, 64} {
+		if err := ValidateDSCP(dscp); (err != nil) != (dscp < 0 || dscp > 63) {
+			t.Errorf("ValidateDSCP(%d): %v", dscp, err)
+		}
+	}
+}
+
 func TestValidateFECParams(t *testing.T) {
 	for _, tt := range []struct {
 		data, parity int

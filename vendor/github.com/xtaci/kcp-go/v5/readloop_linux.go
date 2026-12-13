@@ -25,16 +25,75 @@
 package kcp
 
 import (
+	"encoding/binary"
 	"net"
 	"sync/atomic"
 
 	"github.com/pkg/errors"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sys/unix"
 )
 
 const (
 	batchSize = 256
 )
+
+// SO_RXQ_OVFL is optional. If unavailable, keep receiving without ancillary data.
+func enableRecvDrops(conn net.PacketConn) bool {
+	udp, ok := conn.(udpConn)
+	if !ok {
+		return false
+	}
+	raw, err := udp.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var enabled bool
+	err = raw.Control(func(fd uintptr) {
+		enabled = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RXQ_OVFL, 1) == nil
+	})
+	return err == nil && enabled
+}
+
+func newReadBatch(conn net.PacketConn) []ipv4.Message {
+	msgs := make([]ipv4.Message, batchSize)
+	for i := range msgs {
+		msgs[i].Buffers = [][]byte{make([]byte, mtuLimit)}
+	}
+	if enableRecvDrops(conn) {
+		// Leave space for packet info, TTL/hop limit and traffic class on
+		// caller-supplied sockets. Reuse one slab across all ReadBatch calls.
+		size := 3*unix.CmsgSpace(4) + unix.CmsgSpace(unix.SizeofInet6Pktinfo)
+		oob := make([]byte, size*len(msgs))
+		for i := range msgs {
+			msgs[i].OOB = oob[:size:size]
+			oob = oob[size:]
+		}
+	}
+	return msgs
+}
+
+// Linux attaches a cumulative uint32 to subsequently received datagrams.
+// Keep the previous count local to the socket's read loop, across SNMP resets.
+type recvDropCounter uint32
+
+func (prev *recvDropCounter) observe(oob []byte) {
+	for len(oob) >= unix.CmsgLen(0) {
+		h, data, rest, err := unix.ParseOneSocketControlMessage(oob)
+		if err != nil {
+			return
+		}
+		if h.Level == unix.SOL_SOCKET && h.Type == unix.SO_RXQ_OVFL && len(data) == 4 {
+			current := recvDropCounter(binary.NativeEndian.Uint32(data))
+			if delta := current - *prev; delta != 0 { // unsigned subtraction handles wraparound
+				atomic.AddUint64(&DefaultSnmp.UDPRecvDrops, uint64(delta))
+				*prev = current
+			}
+			return
+		}
+		oob = rest
+	}
+}
 
 // readLoop is the optimized version of readLoop for linux utilizing recvmmsg syscall
 func (s *UDPSession) readLoop() {
@@ -54,10 +113,8 @@ func (s *UDPSession) readLoop() {
 			srcStr = s.remote.String()
 		}
 	}
-	msgs := make([]ipv4.Message, batchSize)
-	for k := range msgs {
-		msgs[k].Buffers = [][]byte{make([]byte, mtuLimit)}
-	}
+	msgs := newReadBatch(s.conn)
+	var drops recvDropCounter
 
 	for {
 		count, err := s.platform.batchConn.ReadBatch(msgs, 0)
@@ -72,6 +129,9 @@ func (s *UDPSession) readLoop() {
 
 		for i := range count {
 			msg := &msgs[i]
+			if msg.NN > 0 {
+				drops.observe(msg.OOB[:msg.NN])
+			}
 
 			// make sure the packet is from the same source
 			if src == nil && srcStr == "" { // set source address if nil
@@ -108,10 +168,8 @@ func (l *Listener) monitor() {
 	}
 
 	// x/net version
-	msgs := make([]ipv4.Message, batchSize)
-	for k := range msgs {
-		msgs[k].Buffers = [][]byte{make([]byte, mtuLimit)}
-	}
+	msgs := newReadBatch(l.conn)
+	var drops recvDropCounter
 
 	for {
 		count, err := batchConn.ReadBatch(msgs, 0)
@@ -122,6 +180,9 @@ func (l *Listener) monitor() {
 
 		for i := range count {
 			msg := &msgs[i]
+			if msg.NN > 0 {
+				drops.observe(msg.OOB[:msg.NN])
+			}
 			l.packetInput(msg.Buffers[0][:msg.N], msg.Addr)
 		}
 	}

@@ -19,7 +19,7 @@
         "interval": 40,
         "resend": 2,
         "nc": 1,
-        "sockbuf": 16777217,
+        "sockbuf": 16777216,
         "smuxver": 2,
         "smuxbuf": 16777217,
         "streambuf": 2097152,

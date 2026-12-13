@@ -1,0 +1,52 @@
+package std
+
+import (
+	"encoding/csv"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	kcp "github.com/xtaci/kcp-go/v5"
+)
+
+func TestSnmpRecordUpgrade(t *testing.T) {
+	header := append([]string{"Unix"}, kcp.DefaultSnmp.Header()...)
+	old := strings.Join(header[:len(header)-2], ",") + "\n"
+	for _, upgrade := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "stats.csv")
+		dest := path
+		if upgrade {
+			if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dest += ".v2"
+		}
+		for range 2 {
+			if err := writeSnmpRecord(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		data, err := os.ReadFile(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := csv.NewReader(strings.NewReader(string(data))).ReadAll()
+		if err != nil || len(rows) != 3 || !slices.Equal(rows[0], header) {
+			t.Fatalf("unexpected SNMP CSV after upgrade=%v: %v, %v", upgrade, rows, err)
+		}
+		if upgrade {
+			if got, err := os.ReadFile(path); err != nil || string(got) != old {
+				t.Fatalf("old CSV modified: %q, %v", got, err)
+			}
+			if err := os.WriteFile(dest, []byte(old), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeSnmpRecord(path); !errors.Is(err, errSnmpHeader) {
+				t.Fatalf("expected incompatible sidecar error, got %v", err)
+			}
+		}
+	}
+}

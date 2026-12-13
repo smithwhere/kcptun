@@ -461,7 +461,7 @@ func (conn *tcpConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// SetDSCP sets the 6bit DSCP field in IPv4 header, or 8bit Traffic Class in IPv6 header.
+// SetDSCP sets the six DSCP bits of IPv4 TOS or IPv6 Traffic Class.
 func (conn *tcpConn) SetDSCP(dscp int) error {
 	for k := range conn.handles {
 		if err := setDSCP(conn.handles[k], dscp); err != nil {
@@ -745,7 +745,7 @@ func setTTL(c *net.TCPConn, ttl int) error {
 	})
 }
 
-// setDSCP sets the 6bit DSCP field in IPv4 header, or 8bit Traffic Class in IPv6 header.
+// setDSCP sets the six DSCP bits of IPv4 TOS or IPv6 Traffic Class.
 func setDSCP(c *net.IPConn, dscp int) error {
 	raw, err := c.SyscallConn()
 	if err != nil {
@@ -754,7 +754,7 @@ func setDSCP(c *net.IPConn, dscp int) error {
 	addr := c.LocalAddr().(*net.IPAddr)
 	return controlSocket(raw, func(fd uintptr) error {
 		if addr.IP.To4() == nil {
-			return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS, dscp)
+			return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS, dscp<<2)
 		}
 		return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, dscp<<2)
 	})

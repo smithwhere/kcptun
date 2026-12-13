@@ -56,6 +56,26 @@ class InvalidConfigTests(unittest.TestCase):
                 with self.subTest(binary=binary, rate=rate):
                     self.assert_rejected(binary, {'ratelimit': rate}, 'ratelimit')
 
+    def test_both_endpoints_reject_bad_sockbuf(self):
+        for binary in (args.client, args.server):
+            for size in (0, -1, 2147483648):
+                with self.subTest(binary=binary, sockbuf=size):
+                    self.assert_rejected(binary, {'sockbuf': size}, 'sockbuf')
+
+    def test_both_endpoints_reject_bad_windows_and_dscp(self):
+        for binary in (args.client, args.server):
+            for name, limit in (('sndwnd', 4294967296), ('rcvwnd', 65536), ('dscp', 64)):
+                for value in (-1, limit):
+                    with self.subTest(binary=binary, parameter=name, value=value):
+                        self.assert_rejected(binary, {name: value}, name)
+
+    def test_socket_buffer_defaults(self):
+        for binary, default in ((args.client, 8388608), (args.server, 4194304)):
+            with self.subTest(binary=binary):
+                output = subprocess.check_output([str(binary.resolve()), '--help'],
+                                                 text=True, timeout=2)
+                self.assertRegex(output, rf'--sockbuf\b.*\(default: {default}\)')
+
     def test_both_endpoints_reject_bad_mtu(self):
         for binary in (args.client, args.server):
             for mtu in (0, 40, 77, 1501):

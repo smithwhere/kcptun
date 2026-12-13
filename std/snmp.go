@@ -24,10 +24,13 @@ package std
 
 import (
 	"encoding/csv"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -52,26 +55,48 @@ func SnmpLogger(path string, interval int) {
 	}
 }
 
-// writeSnmpRecord writes a single SNMP record to the log file.
-// Extracting this logic improves readability and enables proper error handling.
+var errSnmpHeader = errors.New("incompatible SNMP CSV header")
+
 func writeSnmpRecord(path string) error {
-	// split path into dirname and filename
+	now := time.Now()
 	logdir, logfile := filepath.Split(path)
-	// only format logfile
-	f, err := os.OpenFile(logdir+time.Now().Format(logfile), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
+	name := logdir + now.Format(logfile)
+	header := append([]string{"Unix"}, kcp.DefaultSnmp.Header()...)
+	row := append([]string{strconv.FormatInt(now.Unix(), 10)}, kcp.DefaultSnmp.ToSlice()...)
+	err := appendSnmpRecord(name, header, row)
+	if errors.Is(err, errSnmpHeader) {
+		// Leave files written by earlier versions intact across upgrades.
+		return appendSnmpRecord(name+".v2", header, row)
+	}
+	return err
+}
+
+func appendSnmpRecord(name string, header, row []string) error {
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
+	stat, err := f.Stat()
+	if err != nil {
+		return err
+	}
 	w := csv.NewWriter(f)
-	// write header in empty file
-	if stat, err := f.Stat(); err == nil && stat.Size() == 0 {
-		if err := w.Write(append([]string{"Unix"}, kcp.DefaultSnmp.Header()...)); err != nil {
+	if stat.Size() == 0 {
+		if err := w.Write(header); err != nil {
 			return err
 		}
+	} else {
+		existing, err := csv.NewReader(io.LimitReader(f, 4096)).Read()
+		if err != nil {
+			return fmt.Errorf("read SNMP header %s: %w", name, err)
+		}
+		if !slices.Equal(existing, header) {
+			return fmt.Errorf("%s: %w", name, errSnmpHeader)
+		}
 	}
-	if err := w.Write(append([]string{strconv.FormatInt(time.Now().Unix(), 10)}, kcp.DefaultSnmp.ToSlice()...)); err != nil {
+	if err := w.Write(row); err != nil {
 		return err
 	}
 	w.Flush()

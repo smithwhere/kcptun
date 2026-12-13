@@ -286,6 +286,9 @@ func main() {
 			checkError(err)
 		}
 		checkError(std.ValidateCloseWait(config.CloseWait))
+		checkError(std.ValidateSockBuf(config.SockBuf))
+		checkError(std.ValidateWindows(config.SndWnd, config.RcvWnd))
+		checkError(std.ValidateDSCP(config.DSCP))
 		checkError(std.ValidateFECParams(config.DataShard, config.ParityShard))
 		_, err := std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
 		checkError(err)
@@ -335,7 +338,7 @@ func main() {
 		log.Println("datashard:", config.DataShard, "parityshard:", config.ParityShard)
 		log.Println("acknodelay:", config.AckNodelay)
 		log.Println("dscp:", config.DSCP)
-		log.Println("sockbuf:", config.SockBuf)
+		log.Println("sockbuf requested:", config.SockBuf)
 		log.Println("smuxbuf:", config.SmuxBuf)
 		log.Println("framesize:", config.FrameSize)
 		log.Println("streambuf:", config.StreamBuf)
@@ -418,6 +421,9 @@ func main() {
 						return fmt.Errorf("tcp KCP listener %s: %w", listenAddr, err)
 					}
 					listeners = append(listeners, lis)
+					if err := std.ConfigureSocketBuffers(lis, config.SockBuf); err != nil {
+						log.Println("tcpraw buffers:", err)
+					}
 					startListener(lis)
 				} else {
 					return fmt.Errorf("tcp listener %s: %w", listenAddr, err)
@@ -425,12 +431,15 @@ func main() {
 			}
 
 			// Always stand up the UDP listener; this is the default transport.
-			log.Printf("Listening on: %v/udp", listenAddr)
 			lis, err := kcp.ListenWithOptions(listenAddr, block, config.DataShard, config.ParityShard)
 			if err != nil {
 				return fmt.Errorf("udp listener %s: %w", listenAddr, err)
 			}
 			listeners = append(listeners, lis)
+			if err := std.ConfigureSocketBuffers(lis, config.SockBuf); err != nil {
+				return fmt.Errorf("configure UDP buffers on %s: %w", listenAddr, err)
+			}
+			log.Printf("Listening on: %v/udp", listenAddr)
 			startListener(lis)
 		}
 
@@ -445,12 +454,6 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 	defer wg.Done()
 	if err := lis.SetDSCP(config.DSCP); err != nil {
 		log.Println("SetDSCP:", err)
-	}
-	if err := lis.SetReadBuffer(config.SockBuf); err != nil {
-		log.Println("SetReadBuffer:", err)
-	}
-	if err := lis.SetWriteBuffer(config.SockBuf); err != nil {
-		log.Println("SetWriteBuffer:", err)
 	}
 
 	// Drain incoming KCP conversations, configure each one, and hand it off to

@@ -6,6 +6,14 @@ import (
 	kcp "github.com/xtaci/kcp-go/v5"
 )
 
+// ValidateDSCP leaves the low two bits of the traffic class for ECN.
+func ValidateDSCP(dscp int) error {
+	if dscp < 0 || dscp > 63 {
+		return fmt.Errorf("dscp must be between 0 and 63")
+	}
+	return nil
+}
+
 // ValidateFECParams checks the limits shared by the KCP encoder and decoder.
 // Either zero shard count disables FEC, as supported by kcp-go.
 func ValidateFECParams(data, parity int) error {
