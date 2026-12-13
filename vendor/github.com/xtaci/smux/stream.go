@@ -26,13 +26,20 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// wrapper for GC
+// Stream is a multiplexed connection. Copies share the same handle.
 type Stream struct {
+	*streamHandle
+}
+
+// AcceptStream installs its finalizer on this handle. The session keeps
+// the inner stream, so blocking operations must keep the handle alive too.
+type streamHandle struct {
 	*stream
 }
 
@@ -191,7 +198,8 @@ func (s *stream) ID() uint32 {
 }
 
 // Read reads data from the stream into the provided buffer.
-func (s *stream) Read(b []byte) (n int, err error) {
+func (s *streamHandle) Read(b []byte) (n int, err error) {
+	defer runtime.KeepAlive(s)
 	for {
 		switch s.sess.config.Version {
 		case 2:
@@ -301,7 +309,8 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 // WriteTo calls Write in a loop until there is no more data to write or when an error occurs.
 // If the underlying stream is a v2 stream, it will send window update to peer when necessary.
 // If the underlying stream is a v1 stream, it will not send window update to peer.
-func (s *stream) WriteTo(w io.Writer) (n int64, err error) {
+func (s *streamHandle) WriteTo(w io.Writer) (n int64, err error) {
+	defer runtime.KeepAlive(s)
 	switch s.sess.config.Version {
 	case 2:
 		return s.writeToV2(w)
@@ -505,7 +514,8 @@ func (s *stream) checkWriteClosed() error {
 //
 // Note that the behavior when multiple goroutines write concurrently is not deterministic,
 // frames may interleave in random way.
-func (s *stream) Write(b []byte) (n int, err error) {
+func (s *streamHandle) Write(b []byte) (n int, err error) {
+	defer runtime.KeepAlive(s)
 	switch s.sess.config.Version {
 	case 2:
 		return s.writeV2(b)
@@ -681,7 +691,8 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 // After CloseWrite, the stream can still receive data from the peer,
 // but any further writes will return io.ErrClosedPipe.
 // This is similar to net.TCPConn.CloseWrite().
-func (s *stream) CloseWrite() error {
+func (s *streamHandle) CloseWrite() error {
+	defer runtime.KeepAlive(s)
 	var once bool
 	s.writeClosedOnce.Do(func() {
 		close(s.chWriteClosed)
@@ -706,7 +717,8 @@ func (s *stream) CloseWrite() error {
 
 // Close implements net.Conn
 // Close fully closes the stream (both read and write sides).
-func (s *stream) Close() error {
+func (s *streamHandle) Close() error {
+	defer runtime.KeepAlive(s)
 	var once bool
 	s.dieOnce.Do(func() {
 		close(s.die)

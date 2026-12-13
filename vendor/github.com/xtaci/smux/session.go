@@ -224,7 +224,7 @@ func (s *Session) OpenStream() (*Stream, error) {
 		s.streamClosed(sid)
 		return nil, io.ErrClosedPipe
 	default:
-		return &Stream{stream: stream}, nil
+		return &Stream{&streamHandle{stream}}, nil
 	}
 }
 
@@ -245,11 +245,11 @@ func (s *Session) AcceptStream() (*Stream, error) {
 
 	select {
 	case stream := <-s.chAccepts:
-		wrapper := &Stream{stream: stream}
-		runtime.SetFinalizer(wrapper, func(s *Stream) {
+		handle := &streamHandle{stream}
+		runtime.SetFinalizer(handle, func(s *streamHandle) {
 			s.Close()
 		})
-		return wrapper, nil
+		return &Stream{handle}, nil
 	case <-deadline:
 		return nil, ErrTimeout
 	case <-s.chSocketReadError:

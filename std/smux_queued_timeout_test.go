@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -88,9 +89,17 @@ func TestSmuxTimedOutQueuedDataIsNotSent(t *testing.T) {
 			}
 			peerSecond.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 			buf := make([]byte, 64)
+			// An accepted stream must remain live during its last blocking read.
+			// Its finalizer used to close the pipe before the deadline expired.
+			gcDone := make(chan struct{})
+			time.AfterFunc(10*time.Millisecond, func() {
+				runtime.GC()
+				close(gcDone)
+			})
 			n, err := peerSecond.Read(buf)
+			<-gcDone
 			if n != 0 || !errors.Is(err, smux.ErrTimeout) {
-				t.Fatalf("timed-out data was sent: %q, %v", buf[:n], err)
+				t.Fatalf("expected an empty read and timeout, got %q, %v", buf[:n], err)
 			}
 		})
 	}
