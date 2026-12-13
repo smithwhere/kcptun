@@ -4,8 +4,10 @@ import (
 	"errors"
 	"math"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -73,5 +75,32 @@ func TestConfigureSocketBuffers(t *testing.T) {
 	if !errors.Is(err, target.readErr) || !errors.Is(err, target.writeErr) ||
 		!strings.Contains(err.Error(), "SetReadBuffer") || !strings.Contains(err.Error(), "SetWriteBuffer") {
 		t.Fatalf("missing setter error or context: %v", err)
+	}
+}
+
+func TestSocketBufferResourceLimit(t *testing.T) {
+	limit := syscall.ENOBUFS
+	if runtime.GOOS == "windows" {
+		limit = syscall.Errno(10055)
+	}
+	for _, tc := range []struct{ secondErr, want error }{
+		{nil, nil}, {limit, nil}, {net.ErrClosed, net.ErrClosed},
+	} {
+		calls := 0
+		err := setSocketBuffer("SetReadBuffer", func(n int) error {
+			calls++
+			switch {
+			case calls == 1 && n == 8<<20:
+				return &net.OpError{Op: "setsockopt", Err: limit}
+			case calls == 2 && n == 4<<20:
+				return tc.secondErr
+			default:
+				t.Fatalf("unexpected attempt %d for %d bytes", calls, n)
+				return nil
+			}
+		}, DefaultClientSockBuf)
+		if calls != 2 || !errors.Is(err, tc.want) {
+			t.Fatalf("fallback error %v: got %v after %d attempts", tc.secondErr, err, calls)
+		}
 	}
 }

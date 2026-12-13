@@ -106,8 +106,11 @@ On Linux the log reports the requested size and the kernel's `SO_RCVBUF` and
 8 MiB request normally reads back as 16777216 bytes. A warning identifies which
 direction was capped and the corresponding `net.core.rmem_max` or
 `net.core.wmem_max` setting. The tunnel can still run at a capped size.
-kcptun does not change system limits. A failure to set a UDP buffer closes the
-affected connection or aborts listener startup.
+kcptun does not change system limits. If the OS reports insufficient buffer space
+(`ENOBUFS`), requests above 4 MiB are retried at 4 MiB. If that size or a smaller
+request is also refused for lack of space, kcptun keeps the existing buffer and
+logs a warning. Other UDP buffer setup errors close the affected connection or
+abort listener startup.
 
 The following commands request 16 MiB buffers.
 
