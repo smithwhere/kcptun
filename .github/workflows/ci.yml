@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.24.13'
+          go-version: '1.26.12'
           cache: true
       - name: Allow the default UDP buffer size on the disposable runner
         if: runner.environment == 'github-hosted'
@@ -86,16 +86,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.24.13'
+          go-version: '1.26.12'
       - name: Check 64-bit and 32-bit Windows dependencies
         shell: pwsh
         env:
           CGO_ENABLED: '0'
+          GOPROXY: 'off'
         run: |
+          # Vendored builds do not create the module cache saved by setup-go.
+          $modCache = go env GOMODCACHE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path $modCache | Out-Null
           foreach ($arch in 'amd64', '386') {
             $env:GOARCH = $arch
             go vet -mod=vendor ./... ./vendor/...
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             go test -v -mod=vendor ./vendor/golang.org/x/sys/windows ./vendor/github.com/tjfoc/gmsm/sm4 ./vendor/github.com/klauspost/cpuid/v2
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Check configuration rejection on both Windows architectures
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOPROXY: 'off'
+        run: |
+          foreach ($arch in 'amd64', '386') {
+            $env:GOARCH = $arch
+            $bin = Join-Path $env:RUNNER_TEMP "kcptun-$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            go build -mod=vendor -o $bin ./client ./server
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            python tests/test_invalid_config.py --client "$bin/client.exe" --server "$bin/server.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

@@ -20,10 +20,11 @@ the units. RPM installs configuration files with mode `0600` and preserves
 local changes on upgrade. Edit the placeholders before starting any service.
 Both packages use `/usr/bin/kcptun-client` and `/usr/bin/kcptun-server`.
 
-Use Go 1.24 or newer with the checked-in vendor directory when building from
+Use Go 1.26 or newer with the checked-in vendor directory when building from
 this checkout. Run `./build-release.sh` for portable archives or
 `./build-release-cgo.sh` for native binaries in `build/cgo/GOOS-GOARCH/`.
 The latter requires a C compiler and the target system's C library.
+On Debian 13 (trixie), install `golang-go` from trixie-backports.
 
 On FreeBSD, the legacy `kcptun` service name supports one role at a time.
 To run both roles, install the rc scripts as `kcptun_client` and
