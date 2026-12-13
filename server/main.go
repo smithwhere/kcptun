@@ -292,6 +292,10 @@ func main() {
 		checkError(std.ValidateFECParams(config.DataShard, config.ParityShard))
 		_, err := std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
 		checkError(err)
+		mp, err := std.ParseMultiPort(config.Listen)
+		if err != nil {
+			return fmt.Errorf("listen: %w", err)
+		}
 		if config.QPP {
 			_, err := std.ValidateQPPParams(config.QPPCount, config.Key)
 			checkError(err)
@@ -325,7 +329,6 @@ func main() {
 
 		log.Println("version:", VERSION)
 		log.Println("smux version:", config.SmuxVer)
-		log.Println("listening on:", config.Listen)
 		log.Println("target:", config.Target)
 		log.Println("encryption:", config.Crypt)
 		log.Println("QPP:", config.QPP)
@@ -402,13 +405,6 @@ func main() {
 			}()
 		}
 
-		// Parse the listen address which may contain a port range.
-		mp, err := std.ParseMultiPort(config.Listen)
-		if err != nil {
-			log.Println(err)
-			return err
-		}
-
 		// Create listeners for every port inside the configured range.
 		for port := mp.MinPort; port <= mp.MaxPort; port++ {
 			listenAddr := fmt.Sprintf("%v:%v", mp.Host, port)
@@ -443,6 +439,7 @@ func main() {
 			startListener(lis)
 		}
 
+		log.Println("listening on:", config.Listen)
 		return <-listenerErrors
 	}
 	checkError(myApp.Run(os.Args))

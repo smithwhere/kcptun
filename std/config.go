@@ -23,11 +23,13 @@
 package std
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"time"
+	"unicode/utf8"
 )
 
 // BaseConfig contains shared configuration fields between client and server.
@@ -96,7 +98,21 @@ func (c *BaseConfig) ApplyMode() bool {
 	return false
 }
 
-// ParseJSONConfig loads configuration from a JSON file.
+// Check the decoder's raw value before encoding/json can silently replace
+// invalid bytes in a key or accept null while leaving all defaults in place.
+type configObject struct{ dst any }
+
+func (c configObject) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || data[0] != '{' {
+		return fmt.Errorf("invalid JSON config: expected an object")
+	}
+	if !utf8.Valid(data) {
+		return fmt.Errorf("invalid JSON config: invalid UTF-8")
+	}
+	return json.Unmarshal(data, c.dst)
+}
+
+// ParseJSONConfig loads one UTF-8 JSON object, optionally prefixed by a BOM.
 func ParseJSONConfig(config interface{}, path string) error {
 	file, err := os.Open(path)
 	if err != nil {
@@ -104,8 +120,13 @@ func ParseJSONConfig(config interface{}, path string) error {
 	}
 	defer file.Close()
 
-	decoder := json.NewDecoder(file)
-	if err := decoder.Decode(config); err != nil {
+	reader := bufio.NewReader(file)
+	const bom = "\xef\xbb\xbf"
+	if prefix, _ := reader.Peek(len(bom)); string(prefix) == bom {
+		reader.Discard(len(bom))
+	}
+	decoder := json.NewDecoder(reader)
+	if err := decoder.Decode(&configObject{dst: config}); err != nil {
 		return err
 	}
 

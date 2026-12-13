@@ -23,8 +23,10 @@
 package std
 
 import (
+	"net"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/pkg/errors"
 )
@@ -37,20 +39,14 @@ type MultiPort struct {
 
 // ParseMultiPort parses a multiport listener or dialer address.
 func ParseMultiPort(addr string) (*MultiPort, error) {
-	separator := strings.LastIndexByte(addr, ':')
-	if separator < 0 {
+	bareHost, portSpec, err := net.SplitHostPort(addr)
+	if err != nil || portSpec == "" || strings.IndexFunc(bareHost, unicode.IsSpace) >= 0 {
 		return nil, errors.Errorf("malformed address:%v", addr)
 	}
 
-	host := addr[:separator]
-	portSpec := addr[separator+1:]
-	if portSpec == "" {
-		return nil, errors.Errorf("malformed address:%v", addr)
-	}
-
-	// A colon in the host is valid only for bracketed IPv6 addresses. This
-	// avoids treating an unbracketed IPv6 address as a host plus a port.
-	if strings.Contains(host, ":") && !(strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]")) {
+	// Callers append a selected port directly, so retain IPv6 brackets and zones.
+	host := addr[:len(addr)-len(portSpec)-1]
+	if host == "[]" {
 		return nil, errors.Errorf("malformed address:%v", addr)
 	}
 
@@ -86,4 +82,3 @@ func ParseMultiPort(addr string) (*MultiPort, error) {
 	return &MultiPort{Host: host, MinPort: minPort, MaxPort: maxPort}, nil
 
 }
-

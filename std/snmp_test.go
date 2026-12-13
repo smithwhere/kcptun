@@ -50,3 +50,36 @@ func TestSnmpRecordUpgrade(t *testing.T) {
 		}
 	}
 }
+
+func TestSnmpAppendRecordBoundary(t *testing.T) {
+	header := []string{"Unix", "OutPkts"}
+	row := []string{"2", "20"}
+	for _, tc := range []struct {
+		name, existing, separator string
+	}{
+		{"header only", "Unix,OutPkts", "\n"},
+		{"header CRLF", "Unix,OutPkts\r\n", ""},
+		{"final row", "Unix,OutPkts\n1,10", "\n"},
+		{"final CR", "Unix,OutPkts\n1,10\r", "\n"},
+		{"final CRLF", "Unix,OutPkts\r\n1,10\r\n", ""},
+		{"final LF", "Unix,OutPkts\n1,10\n", ""},
+		{"beyond header scan", "Unix,OutPkts\n" + strings.Repeat("1,10\n", 1000) + "1,10", "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "stats.csv")
+			if err := os.WriteFile(path, []byte(tc.existing), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := appendSnmpRecord(path, header, row); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.existing+tc.separator+"2,20\n" {
+				t.Fatalf("unexpected record boundary: %q", got[max(0, len(got)-32):])
+			}
+		})
+	}
+}

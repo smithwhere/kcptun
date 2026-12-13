@@ -36,6 +36,8 @@ func TestParseMultiPortValid(t *testing.T) {
 		{name: "Range", addr: "example.com:2000-2005", host: "example.com", min: 2000, max: 2005},
 		{name: "IPv4Range", addr: "0.0.0.0:1-65535", host: "0.0.0.0", min: 1, max: 65535},
 		{name: "IPv6Range", addr: "[::1]:2000-2005", host: "[::1]", min: 2000, max: 2005},
+		{name: "IPv6Zone", addr: "[fe80::1%eth0]:2000", host: "[fe80::1%eth0]", min: 2000, max: 2000},
+		{name: "AllInterfaces", addr: ":29900", host: "", min: 29900, max: 29900},
 	}
 
 	for _, tt := range tests {
@@ -62,6 +64,11 @@ func TestParseMultiPortInvalid(t *testing.T) {
 		addr string
 	}{
 		{name: "MissingPort", addr: "example.com"},
+		{name: "UnclosedBracket", addr: "[example.com:29900"},
+		{name: "ExtraBracket", addr: "example.com]:29900"},
+		{name: "EmptyBrackets", addr: "[]:29900"},
+		{name: "Whitespace", addr: "bad host:29900"},
+		{name: "BareIPv6", addr: "::1:29900"},
 		{name: "ZeroPort", addr: "example.com:0"},
 		{name: "PortTooLarge", addr: "example.com:70000"},
 		{name: "MaxLessThanMin", addr: "example.com:3000-2000"},
@@ -80,4 +87,3 @@ func TestParseMultiPortInvalid(t *testing.T) {
 		})
 	}
 }
-

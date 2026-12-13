@@ -36,6 +36,20 @@ import (
 	"github.com/xtaci/tcpraw"
 )
 
+// Check static address errors at startup without resolving DNS. A hostname
+// may become resolvable after the client starts. Only listeners allow :port.
+func parseRemoteAddress(addr string) (*std.MultiPort, error) {
+	mp, err := std.ParseMultiPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("remoteaddr: %w", err)
+	}
+	mp.Host = strings.TrimSuffix(strings.TrimPrefix(mp.Host, "["), "]")
+	if strings.TrimSpace(mp.Host) == "" {
+		return nil, fmt.Errorf("remoteaddr: missing host")
+	}
+	return mp, nil
+}
+
 // dial establishes a connection to the configured remote endpoint.
 func dial(config *Config, block kcp.BlockCrypt) (*kcp.UDPSession, error) {
 	return dialContext(context.Background(), config, block)
@@ -47,7 +61,7 @@ func dialContext(ctx context.Context, config *Config, block kcp.BlockCrypt) (*kc
 	}
 	// The address belongs to this configuration, not to the process. Caching
 	// it globally would silently route later calls to an earlier remote.
-	multiPort, err := std.ParseMultiPort(config.RemoteAddr)
+	multiPort, err := parseRemoteAddress(config.RemoteAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -60,8 +74,7 @@ func dialContext(ctx context.Context, config *Config, block kcp.BlockCrypt) (*kc
 	}
 
 	port := uint64(multiPort.MinPort) + randport%uint64(multiPort.MaxPort-multiPort.MinPort+1)
-	host := strings.TrimSuffix(strings.TrimPrefix(multiPort.Host, "["), "]")
-	remoteAddr, err := resolveRemote(ctx, net.DefaultResolver, host, port)
+	remoteAddr, err := resolveRemote(ctx, net.DefaultResolver, multiPort.Host, port)
 	if err != nil {
 		return nil, err
 	}
