@@ -59,6 +59,8 @@ type Snmp struct {
 	RingBufferRcvQueue  uint64 // Len of segments in receive queue ring buffer
 	RingBufferSndBuffer uint64 // Len of segments in send buffer ring buffer
 	OOBPackets          uint64 // number of OOB packets received
+	UDPRecvDrops        uint64 // per-socket receive drops reported by Linux SO_RXQ_OVFL
+	PostQueueDrops      uint64 // packets dropped because chPostProcessing was full
 }
 
 func newSnmp() *Snmp {
@@ -98,6 +100,8 @@ func (s *Snmp) Header() []string {
 		"RingBufferRcvQueue",
 		"RingBufferSndBuffer",
 		"OOBPackets",
+		"UDPRecvDrops",
+		"PostQueueDrops",
 	}
 }
 
@@ -135,6 +139,8 @@ func (s *Snmp) ToSlice() []string {
 		strconv.FormatUint(snmp.RingBufferRcvQueue, 10),
 		strconv.FormatUint(snmp.RingBufferSndBuffer, 10),
 		strconv.FormatUint(snmp.OOBPackets, 10),
+		strconv.FormatUint(snmp.UDPRecvDrops, 10),
+		strconv.FormatUint(snmp.PostQueueDrops, 10),
 	}
 }
 
@@ -171,6 +177,8 @@ func (s *Snmp) Copy() *Snmp {
 	d.RingBufferRcvQueue = atomic.LoadUint64(&s.RingBufferRcvQueue)
 	d.RingBufferSndBuffer = atomic.LoadUint64(&s.RingBufferSndBuffer)
 	d.OOBPackets = atomic.LoadUint64(&s.OOBPackets)
+	d.UDPRecvDrops = atomic.LoadUint64(&s.UDPRecvDrops)
+	d.PostQueueDrops = atomic.LoadUint64(&s.PostQueueDrops)
 	return d
 }
 
@@ -206,6 +214,8 @@ func (s *Snmp) Reset() {
 	atomic.StoreUint64(&s.RingBufferRcvQueue, 0)
 	atomic.StoreUint64(&s.RingBufferSndBuffer, 0)
 	atomic.StoreUint64(&s.OOBPackets, 0)
+	atomic.StoreUint64(&s.UDPRecvDrops, 0)
+	atomic.StoreUint64(&s.PostQueueDrops, 0)
 }
 
 // DefaultSnmp is the global KCP connection statistics collector

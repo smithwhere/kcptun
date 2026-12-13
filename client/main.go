@@ -193,7 +193,7 @@ func main() {
 		},
 		cli.IntFlag{
 			Name:  "sockbuf",
-			Value: 4194304, // default socket buffer size in bytes
+			Value: std.DefaultClientSockBuf,
 			Usage: "per-socket buffer in bytes",
 		},
 		smuxVersionFlag(),
@@ -303,6 +303,9 @@ func main() {
 			log.Fatal("conn must be between 1 and 65535")
 		}
 		checkError(validateExpiry(config.AutoExpire, config.ScavengeTTL))
+		checkError(std.ValidateSockBuf(config.SockBuf))
+		checkError(std.ValidateWindows(config.SndWnd, config.RcvWnd))
+		checkError(std.ValidateDSCP(config.DSCP))
 		checkError(std.ValidateCloseWait(config.CloseWait))
 		checkError(std.ValidateFECParams(config.DataShard, config.ParityShard))
 		_, err := std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
@@ -370,7 +373,7 @@ func main() {
 		log.Println("datashard:", config.DataShard, "parityshard:", config.ParityShard)
 		log.Println("acknodelay:", config.AckNodelay)
 		log.Println("dscp:", config.DSCP)
-		log.Println("sockbuf:", config.SockBuf)
+		log.Println("sockbuf requested:", config.SockBuf)
 		log.Println("smuxbuf:", config.SmuxBuf)
 		log.Println("framesize:", config.FrameSize)
 		log.Println("streambuf:", config.StreamBuf)
@@ -523,11 +526,12 @@ func createConnContext(ctx context.Context, config *Config, block kcp.BlockCrypt
 	if err := kcpconn.SetDSCP(config.DSCP); err != nil {
 		log.Println("SetDSCP:", err)
 	}
-	if err := kcpconn.SetReadBuffer(config.SockBuf); err != nil {
-		log.Println("SetReadBuffer:", err)
-	}
-	if err := kcpconn.SetWriteBuffer(config.SockBuf); err != nil {
-		log.Println("SetWriteBuffer:", err)
+	if err := std.ConfigureSocketBuffers(kcpconn, config.SockBuf); err != nil {
+		if !config.TCP {
+			kcpconn.Close()
+			return nil, errors.Wrap(err, "configure UDP buffers")
+		}
+		log.Println("tcpraw buffers:", err)
 	}
 	log.Println("smux version:", config.SmuxVer, "on connection:", kcpconn.LocalAddr(), "->", kcpconn.RemoteAddr())
 	smuxConfig, err := std.BuildSmuxConfig(
@@ -619,25 +623,32 @@ func scavenger(ch chan timedSession, config *Config) {
 	sessionList := make([]timedSession, 0, 16)
 	for {
 		select {
-		case item := <-ch:
+		case item, ok := <-ch:
+			if !ok {
+				return
+			}
 			sessionList = append(sessionList, timedSession{
 				item.session,
 				item.expiryDate.Add(time.Duration(config.ScavengeTTL) * time.Second)})
 		case <-ticker.C:
-			// Reuse slice capacity to avoid allocation
-			newList := sessionList[:0]
-			for k := range sessionList {
-				s := sessionList[k]
-				if s.session.IsClosed() {
-					log.Println("scavenger: session normally closed:", s.session.LocalAddr())
-				} else if time.Now().After(s.expiryDate) {
-					s.session.Close()
-					log.Println("scavenger: session closed due to ttl:", s.session.LocalAddr())
-				} else {
-					newList = append(newList, sessionList[k])
-				}
-			}
-			sessionList = newList
+			sessionList = sweepSessions(sessionList, time.Now())
 		}
 	}
+}
+
+func sweepSessions(sessions []timedSession, now time.Time) []timedSession {
+	live := sessions[:0]
+	for _, s := range sessions {
+		if s.session.IsClosed() {
+			log.Println("scavenger: session normally closed:", s.session.LocalAddr())
+		} else if !now.Before(s.expiryDate) {
+			s.session.Close()
+			log.Println("scavenger: session closed due to ttl:", s.session.LocalAddr())
+		} else {
+			live = append(live, s)
+		}
+	}
+	// Reuse capacity without retaining closed sessions and their buffers.
+	clear(sessions[len(live):])
+	return live
 }

@@ -95,15 +95,28 @@ net.core.netdev_max_backlog=2048 // Proportional to -rcvwnd
 ```
 FreeBSD-related sysctl settings can be found here: https://github.com/xtaci/kcptun/blob/master/dist/freebsd/sysctl_freebsd
 
-You can also increase the per-socket buffer by adding the parameter (default 4MB):
-```
--sockbuf 16777217
-```
-For **slow processors**, increasing this buffer is **CRITICAL** for proper packet reception.
+`-sockbuf` requests a buffer in bytes for **each direction of each socket**. The
+client defaults to 8 MiB (8388608) and the server to 4 MiB (4194304). A positive
+value up to 2147483647 in the CLI or JSON overrides the default. Larger buffers
+can absorb short bursts while the CPU processes earlier packets. On devices with
+limited RAM, account for the number of concurrent sockets (`-conn` and port ranges).
+
+On Linux the log reports the requested size and the kernel's `SO_RCVBUF` and
+`SO_SNDBUF` values. Linux doubles the accepted sizes for bookkeeping, so an
+8 MiB request normally reads back as 16777216 bytes. A warning identifies which
+direction was capped and the corresponding `net.core.rmem_max` or
+`net.core.wmem_max` setting. The tunnel can still run at a capped size.
+kcptun does not change system limits. If the OS reports insufficient buffer space
+(`ENOBUFS`), requests above 4 MiB are retried at 4 MiB. If that size or a smaller
+request is also refused for lack of space, kcptun keeps the existing buffer and
+logs a warning. Other UDP buffer setup errors close the affected connection or
+abort listener startup.
+
+The following commands request 16 MiB buffers.
 
 ```
-KCP Client: ./client_darwin_amd64 -r "KCP_SERVER_IP:4000" -l ":8388" -mode fast3 -nocomp -autoexpire 900 -sockbuf 16777217 -dscp 46
-KCP Server: ./server_linux_amd64 -t "TARGET_IP:8388" -l ":4000" -mode fast3 -nocomp -sockbuf 16777217 -dscp 46
+KCP Client: ./client_darwin_amd64 -r "KCP_SERVER_IP:4000" -l ":8388" -mode fast3 -nocomp -autoexpire 900 -sockbuf 16777216 -dscp 46
+KCP Server: ./server_linux_amd64 -t "TARGET_IP:8388" -l ":4000" -mode fast3 -nocomp -sockbuf 16777216 -dscp 46
 ```
 The above commands will establish a port forwarding channel for port 8388/tcp as follows:
 
@@ -241,7 +254,7 @@ GLOBAL OPTIONS:
    --parityshard value, --ps value  set reed-solomon erasure coding - parityshard (default: 3)
    --dscp value                     set DSCP(6bit) (default: 0)
    --nocomp                         disable compression
-   --sockbuf value                  per-socket buffer in bytes (default: 4194304)
+   --sockbuf value                  per-socket buffer in bytes (default: 8388608)
    --smuxver value                  specify smux version, available 1,2 (default: 1)
    --smuxbuf value                  the overall de-mux buffer in bytes (default: 4194304)
    --framesize value                smux max frame size (default: 8192)
@@ -398,7 +411,7 @@ Differentiated Services (DiffServ) is a computer networking architecture that sp
 
 DiffServ uses a 6-bit differentiated services code point (DSCP) in the 8-bit differentiated services field (DS field) in the IP header for packet classification purposes. The DS field and ECN field replace the outdated IPv4 TOS field.
 
-Set each side with ```-dscp value```. Here are some [commonly used DSCP values](https://en.wikipedia.org/wiki/Differentiated_services#Commonly_used_DSCP_values).
+Set each side with `-dscp value` (0–63). Both IPv4 and IPv6 use the upper six bits and leave the lower two bits for ECN. Here are some [commonly used DSCP values](https://en.wikipedia.org/wiki/Differentiated_services#Commonly_used_DSCP_values).
 
 ### Cryptoanalysis
 
@@ -533,11 +546,23 @@ type Snmp struct {
     FECRecovered     uint64 // correct packets recovered from FEC
     FECErrs          uint64 // incorrect packets recovered from FEC
     FECParityShards  uint64 // FEC segments received
-    FECShortShards   uint64 // number of data shards that's not enough for recovery
+    UDPRecvDrops     uint64 // local UDP socket receive drops reported by Linux
+    PostQueueDrops   uint64 // full local KCP post-processing queue
 }
 ```
 
 Sending a `SIGUSR1` signal to the KCP Client or KCP Server will dump SNMP information to the console, similar to `/proc/net/snmp`. You can use this information for fine-grained tuning.
+
+Use `-snmplog ./snmp-20060102.csv -snmpperiod 60` for periodic snapshots.
+If an existing CSV has an older header, new records go to the same filename
+with `.v2` appended. Compare successive samples from the same process.
+
+- `UDPRecvDrops` aggregates Linux `SO_RXQ_OVFL` deltas across local UDP sockets.
+  A later received packet carries the count. Drops just before a socket closes
+  may be missing. Unsupported platforms, kernels and raw TCP provide no samples.
+- `PostQueueDrops` counts packets discarded when the local KCP send
+  post-processing queue fills, including best-effort out-of-band packets.
+  KCP can retransmit lost data. Neither counter measures end-to-end network loss.
 
 
 

@@ -1,0 +1,81 @@
+package std
+
+import (
+	"bytes"
+	"errors"
+	"log"
+	"math"
+	"net"
+	"regexp"
+	"strings"
+	"testing"
+
+	kcp "github.com/xtaci/kcp-go/v5"
+)
+
+func captureSocketBufferLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+	return &buf
+}
+
+func TestSocketBufferUDPReadback(t *testing.T) {
+	lis, err := kcp.ListenWithOptions("127.0.0.1:0", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+	session, err := kcp.DialWithOptions(lis.Addr().String(), nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	buf := captureSocketBufferLog(t)
+	readback := regexp.MustCompile(`requested=8388608 SO_RCVBUF=[1-9][0-9]* SO_SNDBUF=[1-9][0-9]*`)
+	for _, socket := range []socketBufferTarget{lis, session} {
+		buf.Reset()
+		if err := ConfigureSocketBuffers(socket, DefaultClientSockBuf); err != nil {
+			t.Fatal(err)
+		}
+		if !readback.MatchString(buf.String()) {
+			t.Fatalf("%T missing kernel buffer sizes: %s", socket, buf)
+		}
+	}
+}
+
+func TestSocketBufferCaps(t *testing.T) {
+	buf := captureSocketBufferLog(t)
+	for _, tt := range []struct {
+		requested, receive, send int
+		readCap, writeCap        bool
+	}{
+		{8192, 16384, 16384, false, false},
+		{1, 2304, 4608, false, false}, // kernel minimums
+		{8192, 8192, 16384, true, false},
+		{8192, 16384, 8192, false, true},
+		{math.MaxInt32, math.MaxInt32 - 1, math.MaxInt32 - 1, true, true},
+	} {
+		buf.Reset()
+		logSocketBuffers(&net.UDPAddr{}, tt.requested, tt.receive, tt.send)
+		if strings.Contains(buf.String(), "net.core.rmem_max") != tt.readCap ||
+			strings.Contains(buf.String(), "net.core.wmem_max") != tt.writeCap {
+			t.Errorf("unexpected cap warning for %+v: %s", tt, buf)
+		}
+	}
+}
+
+func TestSocketBufferReadbackAdvisory(t *testing.T) {
+	buf := captureSocketBufferLog(t)
+	var target testBufferTarget
+	if err := ConfigureSocketBuffers(&target, 4096); err != nil || buf.Len() != 0 {
+		t.Fatalf("unexpected non-UDP readback: %v %s", err, buf)
+	}
+	target.controlErr = errors.New("control failed")
+	if err := ConfigureSocketBuffers(&target, 4096); err != nil || !strings.Contains(buf.String(), "control failed") {
+		t.Fatalf("expected advisory readback failure: %v %s", err, buf)
+	}
+}
