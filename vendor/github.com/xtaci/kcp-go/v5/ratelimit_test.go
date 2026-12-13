@@ -78,6 +78,7 @@ func checkFECBatch(t *testing.T, data, groups, dup int) {
 		conn:               out,
 		kcp:                NewKCP(1, nil),
 		die:                make(chan struct{}),
+		postDone:           make(chan struct{}),
 		chPostProcessing:   make(chan sendRequest, groups*data),
 		chSocketWriteError: make(chan struct{}),
 		fecEncoder:         newFECEncoder(data, parity, 0),
@@ -100,7 +101,8 @@ func checkFECBatch(t *testing.T, data, groups, dup int) {
 			want = append(want, bytes.Clone(shard)) // encoder reuses parity buffers
 		}
 	}
-	close(s.die) // drain the prefilled queue synchronously
+	// End the input without canceling the pacing wait for the last batch.
+	close(s.chPostProcessing)
 	s.postProcess()
 	if count := groups * (data*(1+dup) + parity); len(want) != count || len(out.packets) != count {
 		t.Fatalf("sent %d packets, reference %d, want %d", len(out.packets), len(want), count)
