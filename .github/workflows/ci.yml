@@ -50,10 +50,12 @@ jobs:
           done
       - name: Static analysis
         run: |
-          go vet -mod=vendor ./... ./vendor/github.com/xtaci/... ./vendor/github.com/coreos/go-iptables/iptables
+          go vet -mod=vendor ./... ./vendor/...
           go build -mod=vendor ./vendor/...
           for script in build-release*.sh dist/freebsd/*.rc.conf; do bash -n "$script"; done
           python3 vendor/github.com/google/gopacket/layers/test_creator.py --help >/dev/null
+      - name: Verify memory mapping and SM4 compatibility
+        run: go test -v -race -mod=vendor ./vendor/golang.org/x/sys/unix ./vendor/github.com/tjfoc/gmsm/sm4
       - name: Build integration-test binaries
         run: |
           go build -mod=vendor -o /tmp/kcptun-audit-client ./client
@@ -77,3 +79,23 @@ jobs:
           for role in client server; do
             docker run --rm --network=none kcptun-test "/bin/$role" --version
           done
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.24.13'
+      - name: Check 64-bit and 32-bit Windows dependencies
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          foreach ($arch in 'amd64', '386') {
+            $env:GOARCH = $arch
+            go vet -mod=vendor ./... ./vendor/...
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            go test -v -mod=vendor ./vendor/golang.org/x/sys/windows ./vendor/github.com/tjfoc/gmsm/sm4 ./vendor/github.com/klauspost/cpuid/v2
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }

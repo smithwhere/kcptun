@@ -8,6 +8,7 @@ package windows
 
 import (
 	errorspkg "errors"
+	"syscall"
 	"unsafe"
 )
 
@@ -153,14 +154,15 @@ func DecomposeCommandLine(commandLine string) ([]string, error) {
 		return nil, errorspkg.New("string with NUL passed to DecomposeCommandLine")
 	}
 	var argc int32
-	argv, err := commandLineToArgv(&utf16CommandLine[0], &argc)
+	argv, err := CommandLineToArgv(&utf16CommandLine[0], &argc)
 	if err != nil {
 		return nil, err
 	}
 	defer LocalFree(Handle(unsafe.Pointer(argv)))
 
 	var args []string
-	for _, p := range unsafe.Slice(argv, argc) {
+	// The Win32 allocation has argc entries, independent of the legacy array bound.
+	for _, p := range unsafe.Slice((**uint16)(unsafe.Pointer(argv)), argc) {
 		args = append(args, UTF16PtrToString(p))
 	}
 	return args, nil
@@ -177,9 +179,7 @@ func DecomposeCommandLine(commandLine string) ([]string, error) {
 // any bound on the lengths of the individual argument strings.
 // (See https://go.dev/issue/63236.)
 func CommandLineToArgv(cmd *uint16, argc *int32) (argv *[8192]*[8192]uint16, err error) {
-	argp, err := commandLineToArgv(cmd, argc)
-	argv = (*[8192]*[8192]uint16)(unsafe.Pointer(argp))
-	return argv, err
+	return syscall.CommandLineToArgv(cmd, argc)
 }
 
 func CloseOnExec(fd Handle) {
@@ -203,46 +203,4 @@ func FullPath(name string) (path string, err error) {
 			return UTF16ToString(buf[:n]), nil
 		}
 	}
-}
-
-// NewProcThreadAttributeList allocates a new ProcThreadAttributeListContainer, with the requested maximum number of attributes.
-func NewProcThreadAttributeList(maxAttrCount uint32) (*ProcThreadAttributeListContainer, error) {
-	var size uintptr
-	err := initializeProcThreadAttributeList(nil, maxAttrCount, 0, &size)
-	if err != ERROR_INSUFFICIENT_BUFFER {
-		if err == nil {
-			return nil, errorspkg.New("unable to query buffer size from InitializeProcThreadAttributeList")
-		}
-		return nil, err
-	}
-	alloc, err := LocalAlloc(LMEM_FIXED, uint32(size))
-	if err != nil {
-		return nil, err
-	}
-	// size is guaranteed to be ≥1 by InitializeProcThreadAttributeList.
-	al := &ProcThreadAttributeListContainer{data: (*ProcThreadAttributeList)(unsafe.Pointer(alloc))}
-	err = initializeProcThreadAttributeList(al.data, maxAttrCount, 0, &size)
-	if err != nil {
-		return nil, err
-	}
-	return al, err
-}
-
-// Update modifies the ProcThreadAttributeList using UpdateProcThreadAttribute.
-func (al *ProcThreadAttributeListContainer) Update(attribute uintptr, value unsafe.Pointer, size uintptr) error {
-	al.pointers = append(al.pointers, value)
-	return updateProcThreadAttribute(al.data, 0, attribute, value, size, nil, nil)
-}
-
-// Delete frees ProcThreadAttributeList's resources.
-func (al *ProcThreadAttributeListContainer) Delete() {
-	deleteProcThreadAttributeList(al.data)
-	LocalFree(Handle(unsafe.Pointer(al.data)))
-	al.data = nil
-	al.pointers = nil
-}
-
-// List returns the actual ProcThreadAttributeList to be passed to StartupInfoEx.
-func (al *ProcThreadAttributeListContainer) List() *ProcThreadAttributeList {
-	return al.data
 }
