@@ -952,17 +952,7 @@ type StartupInfoEx struct {
 }
 
 // ProcThreadAttributeList is a placeholder type to represent a PROC_THREAD_ATTRIBUTE_LIST.
-//
-// To create a *ProcThreadAttributeList, use NewProcThreadAttributeList, update
-// it with ProcThreadAttributeListContainer.Update, free its memory using
-// ProcThreadAttributeListContainer.Delete, and access the list itself using
-// ProcThreadAttributeListContainer.List.
 type ProcThreadAttributeList struct{}
-
-type ProcThreadAttributeListContainer struct {
-	data     *ProcThreadAttributeList
-	pointers []unsafe.Pointer
-}
 
 type ProcessInformation struct {
 	Process   Handle
