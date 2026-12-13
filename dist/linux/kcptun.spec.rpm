@@ -8,11 +8,11 @@ Release:        1
 Summary:        A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
 
 License:        MIT
-URL:            https://github.com/xtaci/kcptun
+URL:            https://github.com/smithwhere/kcptun
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  golang
-BuildRequires:  glibc-static
+BuildRequires:  golang >= 1.24
+BuildRequires:  systemd-rpm-macros
 
 %description
 A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
@@ -35,9 +35,10 @@ A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
 %autosetup
 
 %build
-LDFLAGS='-s -w -linkmode=external -extldflags -static -X main.VERSION=%{version}'
-go build -ldflags "$LDFLAGS" -o %{name}-server github.com/xtaci/kcptun/server
-go build -ldflags "$LDFLAGS" -o %{name}-client github.com/xtaci/kcptun/client
+export CGO_ENABLED=0
+LDFLAGS='-s -w -X main.VERSION=%{version}'
+go build -mod=vendor -ldflags "$LDFLAGS" -o %{name}-server ./server
+go build -mod=vendor -ldflags "$LDFLAGS" -o %{name}-client ./client
 
 %install
 rm -rf $RPM_BUILD_ROOT
@@ -47,8 +48,8 @@ rm -rf $RPM_BUILD_ROOT
 %{__install} -p -m 755 kcptun-client $RPM_BUILD_ROOT%{_bindir}/kcptun-client
 
 %{__mkdir} -p $RPM_BUILD_ROOT%{_sysconfdir}/%{name}
-%{__install} -p -m 644 examples/server.json $RPM_BUILD_ROOT%{_sysconfdir}/%{name}/server.json
-%{__install} -p -m 644 examples/local.json $RPM_BUILD_ROOT%{_sysconfdir}/%{name}/client.json
+%{__install} -p -m 600 dist/server.json.example $RPM_BUILD_ROOT%{_sysconfdir}/%{name}/server.json
+%{__install} -p -m 600 dist/local.json.example $RPM_BUILD_ROOT%{_sysconfdir}/%{name}/client.json
 
 %{__mkdir} -p $RPM_BUILD_ROOT%{_unitdir}
 cat > $RPM_BUILD_ROOT%{_unitdir}/kcptun-server.service <<EOF

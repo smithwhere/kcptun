@@ -3,7 +3,7 @@
     "remoteaddr": "127.0.0.1:29900-29999",
     "key": "PASSWORD",
     "crypt": "aes-128",
-    "qpp":true,
+    "qpp": false,
     "qpp-count":61,
     "mode": "fast3",
     "mtu": 1400,
@@ -19,12 +19,13 @@
     "interval": 40,
     "resend": 2,
     "nc": 1,
-    "sockbuf": 16777216,
+    "sockbuf": 8388608,
     "smuxver": 2,
     "smuxbuf": 16777217,
     "streambuf": 2097152,
     "keepalive": 10,
     "autoexpire": 300,
+    "scavengettl": 300,
     "quiet": false,
     "tcp": false
 }

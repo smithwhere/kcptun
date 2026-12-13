@@ -12,8 +12,8 @@
 
 [1]: https://img.shields.io/docker/pulls/xtaci/kcptun
 [2]: https://hub.docker.com/r/xtaci/kcptun
-[3]: https://img.shields.io/github/created-at/xtaci/kcptun
-[4]: https://img.shields.io/github/created-at/xtaci/kcptun
+[3]: https://github.com/smithwhere/kcptun/actions/workflows/ci.yml/badge.svg?branch=master
+[4]: https://github.com/smithwhere/kcptun/actions/workflows/ci.yml
 [5]: https://goreportcard.com/badge/github.com/xtaci/kcptun
 [6]: https://goreportcard.com/report/github.com/xtaci/kcptun
 [11]: https://img.shields.io/github/license/xtaci/kcptun
@@ -84,7 +84,7 @@ Increase the number of open files on your server, as:
 
 `ulimit -n 65535`, or write it in `~/.bashrc`.
 
-Suggested [sysctl.conf](https://github.com/xtaci/kcptun/blob/master/dist/linux/sysctl_linux) parameters for Linux to improve UDP packet handling:
+Suggested [sysctl.conf](dist/linux/sysctl_linux) parameters for Linux to improve UDP packet handling:
 
 ```
 net.core.rmem_max=26214400 // BDP - Bandwidth Delay Product
@@ -93,7 +93,7 @@ net.core.wmem_max=26214400
 net.core.wmem_default=26214400
 net.core.netdev_max_backlog=2048 // Proportional to -rcvwnd
 ```
-FreeBSD-related sysctl settings can be found here: https://github.com/xtaci/kcptun/blob/master/dist/freebsd/sysctl_freebsd
+See the [FreeBSD sysctl settings](dist/freebsd/sysctl_freebsd).
 
 `-sockbuf` requests a buffer in bytes for **each direction of each socket**. The
 client defaults to 8 MiB (8388608) and the server to 4 MiB (4194304). A positive
@@ -126,7 +126,9 @@ which relays the original connection:
 
 > Application -> Target Server(8388/tcp) 
 
-**_OR START WITH THESE COMPLETE CONFIGURATION FILES:_** [client](https://github.com/xtaci/kcptun/blob/master/dist/local.json.example) --> [server](https://github.com/xtaci/kcptun/blob/master/dist/server.json.example)
+**Example configuration files** [client](dist/local.json.example) and [server](dist/server.json.example).
+Replace the placeholder key on both sides and review the addresses before starting the services.
+See the [distribution notes](dist/README.md) for service paths and QPP settings.
 
 ## Prebuilt binaries / 预编译二进制
 
@@ -237,7 +239,7 @@ COMMANDS:
 
 GLOBAL OPTIONS:
    --localaddr value, -l value      local listen address (default: ":12948")
-   --remoteaddr value, -r value     kcp server address, eg: "IP:29900" a for single port, "IP:minport-maxport" for port range (default: "vps:29900")
+   --remoteaddr value, -r value     kcp server address, e.g. "host:29900" for a single port or "host:minport-maxport" for a port range (default: "vps:29900")
    --key value                      pre-shared secret between client and server (default: "it's a secrect") [$KCPTUN_KEY]
    --crypt value                    aes, aes-128, aes-128-gcm, aes-192, salsa20, blowfish, twofish, cast5, 3des, tea, xtea, xor, sm4, none, null (default: "aes")
    --mode value                     profiles: fast3, fast2, fast, normal, manual (default: "fast")
@@ -598,8 +600,8 @@ Manual mode allows you to customize low-level KCP behavior. **Make sure you full
 ### Q: Are there example configuration files?
 A: Yes, official example configuration files are provided for quick setup:
 
-- [Client example](https://github.com/xtaci/kcptun/blob/master/dist/local.json.example)
-- [Server example](https://github.com/xtaci/kcptun/blob/master/dist/server.json.example)
+- [Client example](dist/local.json.example)
+- [Server example](dist/server.json.example)
 
 ### Q: What is the difference between `crypt=none` and `crypt=null`?
 A: Both options disable encryption, but they differ in protocol behavior:
