@@ -46,11 +46,14 @@ class InvalidConfigTests(unittest.TestCase):
                     value = settings[overflow_field]
                     if source == 'cli':
                         overflow = f'"{value}" for flag -{overflow_field}: value out of range'
+                        expected = (parameter, overflow)
                     else:
-                        overflow = (f'cannot unmarshal number {value} into Go struct field '
-                                    f'Config.{overflow_field} of type int')
+                        # Go 1.26 includes the embedded struct, Go 1.27 omits it.
+                        prefix = f'cannot unmarshal number {value} into Go struct field Config.'
+                        field = f'{overflow_field} of type int'
+                        expected = (parameter, prefix + field, prefix + 'BaseConfig.' + field)
                     first = result.stdout.partition('\n')[0]
-                    self.assertTrue(first.endswith((parameter, overflow)), result.stdout)
+                    self.assertTrue(first.endswith(expected), result.stdout)
                 else:
                     self.assertIn(parameter.lower(), result.stdout.lower(), result.stdout)
                 self.assertNotIn('listening on:', result.stdout, result.stdout)
