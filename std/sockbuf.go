@@ -28,11 +28,16 @@ type socketBufferTarget interface {
 }
 
 // ConfigureSocketBuffers sets both buffers on a KCP dialer or listener.
-// Read current limits for each new UDP socket. A target can also wrap
-// tcpraw, for which changing the UDP request would be inappropriate.
 func ConfigureSocketBuffers(target socketBufferTarget, requested int) error {
+	_, err := ConfigureSocketBuffersWithBudget(target, requested)
+	return err
+}
+
+// ConfigureSocketBuffersWithBudget also returns the smaller local UDP
+// buffer for burst sizing. Zero identifies a non-UDP transport.
+func ConfigureSocketBuffersWithBudget(target socketBufferTarget, requested int) (int, error) {
 	if err := ValidateSockBuf(requested); err != nil {
-		return err
+		return 0, err
 	}
 	// Control and the setters can take the same KCP lock. Only inspect
 	// the connection type in the callback, then release it before doing I/O.
@@ -45,13 +50,20 @@ func ConfigureSocketBuffers(target socketBufferTarget, requested int) error {
 	if err == nil && udp {
 		read, write = udpBufferSizes(requested)
 	}
-	readErr := setSocketBuffer("SetReadBuffer", target.SetReadBuffer, read, udp)
-	writeErr := setSocketBuffer("SetWriteBuffer", target.SetWriteBuffer, write, udp)
+	read, readErr := setSocketBuffer("SetReadBuffer", target.SetReadBuffer, read, udp)
+	write, writeErr := setSocketBuffer("SetWriteBuffer", target.SetWriteBuffer, write, udp)
 	if readErr != nil || writeErr != nil {
-		return errors.Join(readErr, writeErr)
+		return 0, errors.Join(readErr, writeErr)
 	}
-	reportSocketBuffers(target, requested)
-	return nil
+	actual := reportSocketBuffers(target, requested)
+	if !udp {
+		return 0, nil
+	}
+	if actual > 0 {
+		return actual, nil
+	}
+	// On platforms without readback, use the accepted sizes after retries.
+	return min(read, write), nil
 }
 
 func noBufferSpace(err error) bool {
@@ -65,7 +77,7 @@ func noBufferSpace(err error) bool {
 // Some kernels reject a request instead of clamping it, or account for
 // extra overhead. Back off independently on ENOBUFS. Stop before reducing
 // a large UDP request to a tiny buffer. Retain the old retry for tcpraw.
-func setSocketBuffer(name string, set func(int) error, requested int, udp bool) error {
+func setSocketBuffer(name string, set func(int) error, requested int, udp bool) (int, error) {
 	const legacyFallback = 4 << 20
 	const minRetry = 64 << 10
 	size := requested
@@ -78,12 +90,12 @@ func setSocketBuffer(name string, set func(int) error, requested int, udp bool) 
 			size = legacyFallback
 		default:
 			log.Printf("warning: %s requested=%d, retaining existing buffer: %v", name, requested, err)
-			return nil
+			return min(size, minRetry), nil
 		}
 		err = set(size)
 	}
 	if err != nil {
-		return fmt.Errorf("%s(%d): %w", name, size, err)
+		return 0, fmt.Errorf("%s(%d): %w", name, size, err)
 	}
 	if size != requested {
 		prefix := ""
@@ -92,5 +104,5 @@ func setSocketBuffer(name string, set func(int) error, requested int, udp bool) 
 		}
 		log.Printf("%s%s requested=%d, accepted fallback=%d bytes", prefix, name, requested, size)
 	}
-	return nil
+	return size, nil
 }

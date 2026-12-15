@@ -166,6 +166,7 @@ type (
 
 		// rate limiter (bytes per second)
 		rateLimiter atomic.Value
+		adaptive    *sendControl
 
 		mu sync.Mutex
 
@@ -484,6 +485,9 @@ func (s *UDPSession) SetWriteDelay(delay bool) {
 // SetWindowSize set maximum window size
 func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
+	if s.adaptive != nil && sndwnd > 0 {
+		s.adaptive.maxWindow = 0
+	}
 	s.kcp.WndSize(sndwnd, rcvwnd)
 	s.mu.Unlock()
 }
@@ -606,7 +610,12 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 		limiter = rate.NewLimiter(rate.Limit(bytesPerSecond), maxBatchSize*mtuLimit)
 	}
 
+	s.mu.Lock()
+	if s.adaptive != nil {
+		s.adaptive.pacer = nil
+	}
 	s.rateLimiter.Store(limiter)
+	s.mu.Unlock()
 }
 
 // SetLogger configures the kcp trace logger
@@ -726,20 +735,27 @@ func (s *UDPSession) postProcess() {
 	}
 }
 
-// A single request can add multiple duplicates and FEC shards before the
-// flush check. Each wire datagram is at most mtuLimit bytes, so sending at
-// most maxBatchSize whole datagrams fits the burst set by SetRateLimit.
+// A single request can add duplicates and FEC shards before the flush
+// check. Bound every batch by both the platform and pacing limits.
 func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 	for len(queue) > 0 && !s.stopTx.Load() && s.socketWriteError.Load() == nil {
-		batch := queue[:min(len(queue), maxBatchSize)]
+		limiter, _ := s.rateLimiter.Load().(*rate.Limiter)
+		count := min(len(queue), maxBatchSize)
+		paced := limiter != nil && limiter.Limit() != rate.Inf
+		if paced {
+			// An adaptive burst can be smaller than a full FEC batch.
+			// Split at whole datagrams, including parity and duplicates.
+			if packets := limiter.Burst() / mtuLimit; packets > 0 {
+				count = min(count, packets)
+			}
+		}
+		batch := queue[:count]
 		bytesToSend := 0
 		for i := range batch {
 			bytesToSend += len(batch[i].Buffers[0])
 		}
-		if limiter, ok := s.rateLimiter.Load().(*rate.Limiter); ok && limiter.Limit() != rate.Inf {
-			if !s.waitForPacing(limiter, bytesToSend) {
-				return
-			}
+		if paced && !s.waitForPacing(limiter, bytesToSend) {
+			return
 		}
 		s.tx(batch)
 		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
@@ -780,6 +796,9 @@ func (s *UDPSession) update() {
 	default:
 		s.mu.Lock()
 		interval := s.kcp.flush(IKCP_FLUSH_FULL)
+		if s.adaptive != nil {
+			s.adjustSend(time.Now())
+		}
 		waitsnd := s.kcp.WaitSnd()
 		if waitsnd < int(s.kcp.snd_wnd) {
 			s.notifyWriteEvent()
@@ -906,6 +925,9 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	case s.chPostProcessing <- req:
 		return nil
 	default:
+		if s.adaptive != nil {
+			s.adaptive.queueDrop = true
+		}
 		atomic.AddUint64(&DefaultSnmp.PostQueueDrops, 1)
 		defaultBufferPool.Put(req.buffer)
 		return nil

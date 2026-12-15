@@ -63,15 +63,19 @@ func TestRateLimitRefusalStopsQueue(t *testing.T) {
 func TestRateLimitedFECBatch(t *testing.T) {
 	t.Run("FEC", func(t *testing.T) {
 		// Two groups of 30 data and 3 parity packets fill one 66-packet batch.
-		checkFECBatch(t, 30, 2, 0)
+		checkFECBatch(t, 30, 2, 0, false)
 	})
 	t.Run("FECWithDuplicates", func(t *testing.T) {
 		// The last duplicate brings the queue to 64 just before parity.
-		checkFECBatch(t, maxBatchSize/2, 1, 1)
+		checkFECBatch(t, maxBatchSize/2, 1, 1, false)
 	})
 }
 
-func checkFECBatch(t *testing.T, data, groups, dup int) {
+func TestAdaptiveFECBatch(t *testing.T) {
+	checkFECBatch(t, maxBatchSize/2, 1, 1, true)
+}
+
+func checkFECBatch(t *testing.T, data, groups, dup int, adaptive bool) {
 	const parity = 3
 	out := new(packetRecorder)
 	s := &UDPSession{
@@ -84,7 +88,11 @@ func checkFECBatch(t *testing.T, data, groups, dup int) {
 		fecEncoder:         newFECEncoder(data, parity, 0),
 		dup:                dup,
 	}
-	s.SetRateLimit(1 << 30)
+	if adaptive {
+		s.EnableAdaptiveSend(64<<10, mtuLimit, true, true)
+	} else {
+		s.SetRateLimit(1 << 30)
+	}
 
 	// Compute the expected wire bytes independently of the send queue.
 	ref := newFECEncoder(data, parity, 0)

@@ -36,6 +36,9 @@ import (
 // BaseConfig contains shared configuration fields between client and server.
 // Embedding this struct reduces code duplication and ensures consistency.
 type BaseConfig struct {
+	// Explicit zeroes (including --ratelimit 0) must survive JSON overlays.
+	ManualWindow bool   `json:"-"`
+	ManualRate   bool   `json:"-"`
 	Key          string `json:"key"`
 	Crypt        string `json:"crypt"`
 	Mode         string `json:"mode"`
@@ -99,6 +102,21 @@ func (c *BaseConfig) ApplyMode() bool {
 	return false
 }
 
+// The strict decoder overlays a config that already contains CLI defaults.
+// Inspect presence separately so that a value equal to a default still counts.
+func (c *BaseConfig) recordSendOptions(data []byte) error {
+	var fields struct {
+		Window *int   `json:"sndwnd"`
+		Rate   *int64 `json:"ratelimit"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	c.ManualWindow = c.ManualWindow || fields.Window != nil
+	c.ManualRate = c.ManualRate || fields.Rate != nil
+	return nil
+}
+
 // Check the decoder's raw value before encoding/json can silently replace
 // invalid bytes in a key or accept null while leaving all defaults in place.
 type configObject struct {
@@ -116,7 +134,13 @@ func (c configObject) UnmarshalJSON(data []byte) error {
 	if c.strict {
 		decoder := json.NewDecoder(bytes.NewReader(data))
 		decoder.DisallowUnknownFields()
-		return decoder.Decode(c.dst)
+		if err := decoder.Decode(c.dst); err != nil {
+			return err
+		}
+		if target, ok := c.dst.(interface{ recordSendOptions([]byte) error }); ok {
+			return target.recordSendOptions(data)
+		}
+		return nil
 	}
 	return json.Unmarshal(data, c.dst)
 }

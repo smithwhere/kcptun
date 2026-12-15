@@ -113,7 +113,7 @@ func TestNonUDPSocketBufferResourceLimit(t *testing.T) {
 		} {
 			buf.Reset()
 			calls := 0
-			err := setSocketBuffer(name, func(n int) error {
+			_, err := setSocketBuffer(name, func(n int) error {
 				calls++
 				switch {
 				case calls == 1 && n == 8<<20:
@@ -156,7 +156,7 @@ func TestUDPBufferBackoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			buf.Reset()
 			var calls []int
-			err := setSocketBuffer("SetReadBuffer", func(n int) error {
+			_, err := setSocketBuffer("SetReadBuffer", func(n int) error {
 				calls = append(calls, n)
 				if len(calls) >= len(tc.calls) {
 					return tc.last

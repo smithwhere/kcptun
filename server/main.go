@@ -113,12 +113,12 @@ func main() {
 		cli.Int64Flag{
 			Name:  "ratelimit",
 			Value: 0,
-			Usage: "set maximum outgoing speed (in bytes per second) for a single KCP connection, 0 to disable. Also known as packet pacing.",
+			Usage: "outgoing bytes/s per KCP session (omitted: adaptive UDP pacing, explicit 0: unlimited).",
 		},
 		cli.IntFlag{
 			Name:  "sndwnd",
 			Value: 1024,
-			Usage: "set send window size(num of packets)",
+			Usage: "send window in packets (omitted: adaptive UDP window)",
 		},
 		cli.IntFlag{
 			Name:  "rcvwnd",
@@ -243,6 +243,8 @@ func main() {
 		config.MTU = c.Int("mtu")
 		config.RateLimit = c.Int64("ratelimit")
 		config.SndWnd = c.Int("sndwnd")
+		config.ManualWindow = c.IsSet("sndwnd")
+		config.ManualRate = c.IsSet("ratelimit")
 		config.RcvWnd = c.Int("rcvwnd")
 		config.DataShard = c.Int("datashard")
 		config.ParityShard = c.Int("parityshard")
@@ -302,10 +304,10 @@ func main() {
 		log.Println("QPP:", config.QPP)
 		log.Println("QPP Count:", config.QPPCount)
 		log.Println("nodelay parameters:", config.NoDelay, config.Interval, config.Resend, config.NoCongestion)
-		log.Println("sndwnd:", config.SndWnd, "rcvwnd:", config.RcvWnd)
+		log.Println("configured sndwnd:", config.SndWnd, "rcvwnd:", config.RcvWnd)
 		log.Println("compression:", !config.NoComp)
 		log.Println("mtu:", config.MTU)
-		log.Println("ratelimit:", config.RateLimit)
+		log.Println("configured ratelimit:", config.RateLimit)
 		log.Println("datashard:", config.DataShard, "parityshard:", config.ParityShard)
 		log.Println("acknodelay:", config.AckNodelay)
 		log.Println("dscp:", config.DSCP)
@@ -353,10 +355,10 @@ func main() {
 			wg.Wait()
 		}()
 		listenerErrors := make(chan error, 1)
-		startListener := func(lis *kcp.Listener) {
+		startListener := func(lis *kcp.Listener, budget int) {
 			wg.Add(1)
 			go func() {
-				err := serveListener(lis, _Q_, &config, &wg)
+				err := serveListener(lis, _Q_, &config, &wg, budget)
 				select {
 				case listenerErrors <- err:
 				default:
@@ -379,7 +381,7 @@ func main() {
 					if err := std.ConfigureSocketBuffers(lis, config.SockBuf); err != nil {
 						log.Println("tcpraw buffers:", err)
 					}
-					startListener(lis)
+					startListener(lis, 0)
 				} else {
 					return fmt.Errorf("tcp listener %s: %w", listenAddr, err)
 				}
@@ -391,11 +393,12 @@ func main() {
 				return fmt.Errorf("udp listener %s: %w", listenAddr, err)
 			}
 			listeners = append(listeners, lis)
-			if err := std.ConfigureSocketBuffers(lis, config.SockBuf); err != nil {
+			budget, err := std.ConfigureSocketBuffersWithBudget(lis, config.SockBuf)
+			if err != nil {
 				return fmt.Errorf("configure UDP buffers on %s: %w", listenAddr, err)
 			}
 			log.Printf("Listening on: %v/udp", listenAddr)
-			startListener(lis)
+			startListener(lis, budget)
 		}
 
 		log.Println("listening on:", config.Listen)
@@ -406,7 +409,7 @@ func main() {
 
 // serveListener drains incoming KCP conversations from lis and dispatches each
 // one to handleMux while keeping wg accounting balanced.
-func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Config, wg *sync.WaitGroup) error {
+func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Config, wg *sync.WaitGroup, budget int) error {
 	defer wg.Done()
 	if err := lis.SetDSCP(config.DSCP); err != nil {
 		log.Println("SetDSCP:", err)
@@ -431,9 +434,8 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 			conn.Close()
 			continue
 		}
-		conn.SetWindowSize(config.SndWnd, config.RcvWnd)
+		config.ConfigureSend(conn, budget)
 		conn.SetACKNoDelay(config.AckNodelay)
-		conn.SetRateLimit(uint32(config.RateLimit))
 
 		if config.NoComp {
 			go handleMux(_Q_, conn, config)

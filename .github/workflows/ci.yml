@@ -21,11 +21,13 @@ jobs:
       # Exercise UDP buffer sizing with the runner's native kernel limits.
       - name: Unit tests with race detector
         run: go test -v -race -mod=vendor -timeout 120s ./...
+      - name: Check adaptive and manual UDP send settings
+        run: go test -mod=vendor -count=1 -v -timeout 180s -tags=integration ./tests
       - name: Check UDP buffer sizing with 32-bit Linux integers
         env:
           CGO_ENABLED: '0'
           GOARCH: '386'
-        run: go test -v -mod=vendor -run 'SockBuf|SocketBuffer|UDPBuffer|LinuxBufferSizes' ./std
+        run: go test -v -mod=vendor -run 'SockBuf|SocketBuffer|UDPBuffer|LinuxBufferSizes|Adaptive' ./std ./internal/kcp
       - name: Verify builds and tests against upstream Go modules
         run: |
           go test -mod=readonly -timeout 120s ./...
@@ -100,7 +102,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             go test -v -mod=vendor ./vendor/golang.org/x/sys/windows ./vendor/github.com/tjfoc/gmsm/sm4 ./vendor/github.com/klauspost/cpuid/v2
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            go test -v -mod=vendor -run 'SockBuf|SocketBuffer|UDPBuffer' ./std
+            go test -v -mod=vendor -run 'SockBuf|SocketBuffer|UDPBuffer|Adaptive' ./std ./internal/kcp
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
       - name: Check configuration rejection on both Windows architectures
@@ -118,3 +120,53 @@ jobs:
             python tests/test_invalid_config.py --client "$bin/client.exe" --server "$bin/server.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Run native macOS socket and tunnel tests
+        run: |
+          test "$(uname -s)" = Darwin
+          go version
+          go test -mod=vendor -v -count=1 -timeout 180s ./std ./internal/kcp ./client ./server
+          go test -mod=vendor -v -count=1 -timeout 180s -tags=integration ./tests
+
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the FreeBSD Go toolchain
+        run: |
+          curl --fail --location --retry 3 -o go-freebsd.tar.gz https://go.dev/dl/go1.26.12.freebsd-amd64.tar.gz
+          echo '4e2a73c377535e76c5ec9cb6c0f8876c702df77c71bd92572cd23e3104269403  go-freebsd.tar.gz' | sha256sum -c -
+      - name: Build and run native socket and tunnel tests in FreeBSD
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          release: '15.2'
+          sync: tar
+          copyback: false
+          run: |
+            set -eu
+            test "$(uname -s)" = FreeBSD
+            uname -a
+            tools=$(mktemp -d)
+            tar -xzf go-freebsd.tar.gz -C "$tools"
+            export PATH="$tools/go/bin:$PATH" GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0
+            go version
+            go test -mod=vendor -v -count=1 -timeout 180s ./std ./internal/kcp ./client ./server
+            go test -mod=vendor -v -count=1 -timeout 180s -tags=integration ./tests
