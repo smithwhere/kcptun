@@ -28,11 +28,12 @@ import (
 
 // Config defines the server-side settings supplied via flags or JSON.
 type Config struct {
+	targetNetwork  string
 	std.BaseConfig        // Embed shared configuration
 	Listen         string `json:"listen"`
 	Target         string `json:"target"`
 }
 
 func parseJSONConfig(config *Config, path string) error {
-	return std.ParseJSONConfig(config, path)
+	return std.ParseStartupConfig(config, path)
 }

@@ -128,32 +128,33 @@ var _ BlockCrypt = &blockCrypt{}
 
 // blockCrypt implements BlockCrypt interface using a cipher.Block
 type blockCrypt struct {
-	encMu     sync.Mutex
-	decMu     sync.Mutex
-	encbuf    []byte // encryption working buffer
-	decbuf    []byte // decryption working buffer
-	block     cipher.Block
-	blockSize int // cached block size
+	encMu              sync.Mutex
+	decMu              sync.Mutex
+	encbuf             []byte // encryption working buffer
+	decbuf             []byte // decryption working buffer
+	encBlock, decBlock cipher.Block
+	blockSize          int // cached block size
 }
 
 //go:nosplit
 func (c *blockCrypt) Encrypt(dst, src []byte) {
 	c.encMu.Lock()
-	encrypt(c.block, dst, src, c.encbuf)
+	encrypt(c.encBlock, dst, src, c.encbuf)
 	c.encMu.Unlock()
 }
 
 //go:nosplit
 func (c *blockCrypt) Decrypt(dst, src []byte) {
 	c.decMu.Lock()
-	decrypt(c.block, dst, src, c.decbuf)
+	decrypt(c.decBlock, dst, src, c.decbuf)
 	c.decMu.Unlock()
 }
 
-func newBlockCrypt(block cipher.Block) BlockCrypt {
+func newBlockCrypt(block cipher.Block) *blockCrypt {
 	blockSize := block.BlockSize()
 	return &blockCrypt{
-		block:     block,
+		encBlock:  block,
+		decBlock:  block,
 		blockSize: blockSize,
 		encbuf:    make([]byte, blockSize),
 		decbuf:    make([]byte, 2*blockSize),
@@ -193,7 +194,15 @@ func NewSM4BlockCrypt(key []byte) (BlockCrypt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newBlockCrypt(block), nil
+	// The SM4 implementation mutates its scratch buffers on every block.
+	// Both CFB paths call Encrypt under separate locks, so they must not
+	// share a cipher instance, even when using upstream Go modules.
+	c := newBlockCrypt(block)
+	c.decBlock, err = sm4.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // NewTwofishBlockCrypt https://en.wikipedia.org/wiki/Twofish

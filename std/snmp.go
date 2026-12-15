@@ -34,7 +34,7 @@ import (
 	"strconv"
 	"time"
 
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
 func SnmpLogger(path string, interval int) {

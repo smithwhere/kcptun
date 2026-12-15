@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
 	"time"
+
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
 func TestParseRemoteAddressBeforeDNS(t *testing.T) {
@@ -101,5 +104,81 @@ func TestPreferIPv4Address(t *testing.T) {
 	}
 	if got := preferredIP([]net.IPAddr{v6}); !got.IP.Equal(v6.IP) {
 		t.Fatalf("lost IPv6 fallback: %v", got)
+	}
+}
+
+// tcpReplyConn mirrors tcpraw.ReadFrom's address type on ordinary loopback.
+// Embed PacketConn so KCP exercises its non-UDP receive path, even on Linux.
+type tcpReplyConn struct{ net.PacketConn }
+
+func (c tcpReplyConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, a, err := c.PacketConn.ReadFrom(b)
+	if err != nil {
+		return n, a, err
+	}
+	addr := a.(*net.UDPAddr)
+	return n, &net.TCPAddr{IP: addr.IP, Port: addr.Port, Zone: addr.Zone}, nil
+}
+
+func (c tcpReplyConn) WriteTo(b []byte, a net.Addr) (int, error) {
+	addr, err := net.ResolveUDPAddr("udp", a.String())
+	if err != nil {
+		return 0, err
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+func TestTCPReplyAddress(t *testing.T) {
+	listener, err := kcp.ListenWithOptions("127.0.0.1:0", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	raw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := newTCPSession(tcpReplyConn{raw}, listener.Addr().String(), &Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	listener.SetReadDeadline(deadline)
+	session.SetDeadline(deadline)
+	if _, err = session.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := listener.AcceptKCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peer.SetDeadline(deadline)
+	buf := make([]byte, 4)
+	if _, err = io.ReadFull(peer, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("request %q: %v", buf, err)
+	}
+	if _, err = peer.Write([]byte("pong")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadFull(session, buf); err != nil || string(buf) != "pong" {
+		t.Fatalf("reply %q: %v (peer type %T)", buf, err, session.RemoteAddr())
+	}
+}
+
+func TestTCPRemoteKeepsIPv6Zone(t *testing.T) {
+	raw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := newTCPSession(tcpReplyConn{raw}, "[fe80::1%eth0]:29900", &Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	addr, ok := session.RemoteAddr().(*net.TCPAddr)
+	if !ok || addr.Zone != "eth0" || addr.Port != 29900 {
+		t.Fatalf("incorrect peer: %#v", session.RemoteAddr())
 	}
 }

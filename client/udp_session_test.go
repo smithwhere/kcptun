@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
+	"github.com/smithwhere/kcptun/internal/smux"
 	"github.com/smithwhere/kcptun/std"
-	kcp "github.com/xtaci/kcp-go/v5"
-	"github.com/xtaci/smux"
 )
 
 func loopbackConfig(remote string, noComp bool) *Config {

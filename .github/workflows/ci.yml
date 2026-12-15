@@ -32,12 +32,15 @@ jobs:
           echo 'KCPTUN_REQUIRE_DEFAULT_SOCKBUF=1' >> "$GITHUB_ENV"
       - name: Unit tests with race detector
         run: go test -v -race -mod=vendor -timeout 120s ./...
-      - name: Vendored transport tests with race detector
-        run: go test -v -race -mod=vendor -timeout 120s ./vendor/github.com/xtaci/kcp-go/v5 ./vendor/github.com/xtaci/smux ./vendor/github.com/coreos/go-iptables/iptables
+      - name: Verify builds and tests against upstream Go modules
+        run: |
+          go test -mod=readonly -timeout 120s ./...
+          go build -mod=readonly ./client ./server
+          go mod verify
       - name: Run tcpraw tests on isolated loopback with race detector
         shell: bash
         run: |
-          go test -c -race -mod=vendor -o "$RUNNER_TEMP/tcpraw.test" ./vendor/github.com/xtaci/tcpraw
+          go test -c -race -mod=vendor -o "$RUNNER_TEMP/tcpraw.test" ./internal/tcpraw
           # Match the race binary's libc and expose only loopback to the tests.
           . /etc/os-release
           docker run --rm --network=none --read-only --cap-drop=ALL --cap-add=NET_RAW \

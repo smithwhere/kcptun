@@ -1,8 +1,25 @@
-# Vendored system bindings
+# Transport and vendored system bindings
 
 kcptun builds offline with the versions in `go.mod` and the sources in
 `vendor/`. The copies are maintained for this application. They are not a
 drop-in SDK for unrelated programs.
+
+## Local transport packages
+
+The following locally modified packages live in the main module. Their
+original licenses and tests travel with the sources.
+
+| Directory | Upstream base | Local behavior |
+| --- | --- | --- |
+| `internal/kcp` | xtaci/kcp-go/v5 v5.6.66 | UDP buffers, DSCP, pacing, close handling and independent SM4 directions |
+| `internal/smux` | xtaci/smux v1.5.55 | Session errors, half-close, queued writes and open deadlines |
+| `internal/tcpraw` | xtaci/tcpraw v1.2.32 | Cancellable dialing, socket cleanup and local prerequisites |
+| `internal/iptables` | coreos/go-iptables v0.8.0 | Context-aware commands and lock cleanup |
+
+Use `go test -race -mod=vendor ./...` for the offline build and
+`go test -mod=readonly ./...` to verify module mode. Neither may substitute
+unpatched upstream transports. Import upstream changes deliberately and
+rerun both suites after each refresh.
 
 ## golang.org/x/sys v0.51.0
 
@@ -31,7 +48,7 @@ The SM4 length block retains its historical byte counts using explicit
 64-bit big-endian fields. The 386 CPU feature stub writes the single byte
 required by its Go boolean return type.
 
-When refreshing dependencies, preserve the transport patches and review
+When refreshing dependencies, review
 the syscall subset against the actual consumers. Run
 `go vet -mod=vendor ./... ./vendor/...` for the release targets and the
 Linux and Windows tests in `.github/workflows/ci.yml`. A fresh

@@ -32,7 +32,7 @@ import (
 	"syscall"
 	"time"
 
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
 const (

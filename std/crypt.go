@@ -23,9 +23,12 @@
 package std
 
 import (
-	"log"
+	"crypto/pbkdf2"
+	"crypto/sha1"
+	"fmt"
+	"strings"
 
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
 // cryptMethod maps cipher names to their constructor functions and required key sizes.
@@ -37,43 +40,49 @@ type cryptMethod struct {
 // cryptMethods is a lookup table for supported encryption methods.
 // Using a map simplifies the code and makes adding new ciphers easier.
 var cryptMethods = map[string]cryptMethod{
+	"aes":         {32, kcp.NewAESBlockCrypt},
 	"null":        {0, func(key []byte) (kcp.BlockCrypt, error) { return nil, nil }},
-	"sm4":         {16, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewSM4BlockCrypt(key) }},
-	"tea":         {16, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewTEABlockCrypt(key) }},
-	"xor":         {0, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewSimpleXORBlockCrypt(key) }},
-	"none":        {0, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewNoneBlockCrypt(key) }},
-	"aes-128":     {16, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewAESBlockCrypt(key) }},
-	"aes-192":     {24, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewAESBlockCrypt(key) }},
-	"blowfish":    {0, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewBlowfishBlockCrypt(key) }},
-	"twofish":     {0, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewTwofishBlockCrypt(key) }},
-	"cast5":       {16, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewCast5BlockCrypt(key) }},
-	"3des":        {24, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewTripleDESBlockCrypt(key) }},
-	"xtea":        {16, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewXTEABlockCrypt(key) }},
-	"salsa20":     {0, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewSalsa20BlockCrypt(key) }},
-	"aes-128-gcm": {16, func(key []byte) (kcp.BlockCrypt, error) { return kcp.NewAESGCMCrypt(key) }},
+	"sm4":         {16, kcp.NewSM4BlockCrypt},
+	"tea":         {16, kcp.NewTEABlockCrypt},
+	"xor":         {0, kcp.NewSimpleXORBlockCrypt},
+	"none":        {0, kcp.NewNoneBlockCrypt},
+	"aes-128":     {16, kcp.NewAESBlockCrypt},
+	"aes-192":     {24, kcp.NewAESBlockCrypt},
+	"blowfish":    {0, kcp.NewBlowfishBlockCrypt},
+	"twofish":     {0, kcp.NewTwofishBlockCrypt},
+	"cast5":       {16, kcp.NewCast5BlockCrypt},
+	"3des":        {24, kcp.NewTripleDESBlockCrypt},
+	"xtea":        {16, kcp.NewXTEABlockCrypt},
+	"salsa20":     {0, kcp.NewSalsa20BlockCrypt},
+	"aes-128-gcm": {16, kcp.NewAESGCMCrypt},
 }
 
-// SelectBlockCrypt translates a human readable cipher name into the concrete
-// kcp.BlockCrypt implementation. It also reports the effective cipher name after
-// applying fallbacks so callers can log the final choice.
-func SelectBlockCrypt(method string, pass []byte) (kcp.BlockCrypt, string) {
-	if m, ok := cryptMethods[method]; ok {
-		key := pass
-		if m.keySize > 0 && len(pass) >= m.keySize {
-			key = pass[:m.keySize]
-		}
-		block, err := m.build(key)
-		if err != nil {
-			log.Printf("crypt: failed to create %s cipher: %v, falling back to aes", method, err)
-			block, _ = kcp.NewAESBlockCrypt(pass)
-			return block, "aes"
-		}
-		return block, method
+// SelectBlockCrypt builds exactly the requested cipher. Only an explicit
+// "null" may yield a nil cipher without an error.
+func SelectBlockCrypt(method string, pass []byte) (kcp.BlockCrypt, error) {
+	m, ok := cryptMethods[method]
+	if !ok {
+		return nil, fmt.Errorf("unknown crypt setting %q", method)
 	}
-	// Default to AES for unknown methods
-	block, err := kcp.NewAESBlockCrypt(pass)
+	if m.keySize > 0 {
+		if len(pass) < m.keySize {
+			return nil, fmt.Errorf("derived key too short for %s", method)
+		}
+		pass = pass[:m.keySize]
+	}
+	return m.build(pass)
+}
+
+// DeriveBlock preserves the historical wire format. Use the standard library
+// API so an incompatible crypto policy returns an error before listening.
+func (c *BaseConfig) DeriveBlock() (kcp.BlockCrypt, error) {
+	switch strings.ToLower(strings.TrimSpace(c.Key)) {
+	case "", "it's a secrect", "password":
+		return nil, fmt.Errorf("key: set a private pre-shared key on both endpoints (KCPTUN_KEY, --key or JSON key). Empty, default and example keys are rejected")
+	}
+	pass, err := pbkdf2.Key(sha1.New, c.Key, []byte("kcp-go"), 4096, 32)
 	if err != nil {
-		log.Printf("crypt: failed to create default aes cipher: %v", err)
+		return nil, fmt.Errorf("kcptun key derivation is incompatible with the active crypto policy: %w", err)
 	}
-	return block, "aes"
+	return SelectBlockCrypt(c.Crypt, pass)
 }

@@ -26,7 +26,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 )
 
 // BuildSmuxConfig constructs a smux.Config from CLI parameters and verifies the

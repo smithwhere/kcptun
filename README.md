@@ -112,10 +112,21 @@ request is also refused for lack of space, kcptun keeps the existing buffer and
 logs a warning. Other UDP buffer setup errors close the affected connection or
 abort listener startup.
 
-The following commands request 16 MiB buffers.
+Set the same private key on both endpoints before using these examples.
+Generate it once (for example with `openssl rand -hex 32`) and transfer it
+securely. Set `KCPTUN_KEY` in each process environment or put `key` in a
+mode-0600 JSON file. JSON takes precedence over flags and the environment.
+An empty key, the old built-in default and the sample `PASSWORD` are rejected.
+When upgrading a pair that relied on the default, configure both peers first.
+
+**升级提示** 两端都必须显式配置同一私有密钥。空值、旧版内置密钥和示例占位值会导致启动失败。
+JSON 配置优先于命令行和环境变量。未知字段、算法和模式会报错，请检查 `qpp-count` 的拼写。
+
+The following commands request 16 MiB buffers. Restrict the listener to the
+intended interfaces. This example accepts local client connections only.
 
 ```
-KCP Client: ./client_darwin_amd64 -r "KCP_SERVER_IP:4000" -l ":8388" -mode fast3 -nocomp -autoexpire 900 -sockbuf 16777216 -dscp 46
+KCP Client: ./client_darwin_amd64 -r "KCP_SERVER_IP:4000" -l "127.0.0.1:8388" -mode fast3 -nocomp -autoexpire 900 -sockbuf 16777216 -dscp 46
 KCP Server: ./server_linux_amd64 -t "TARGET_IP:8388" -l ":4000" -mode fast3 -nocomp -sockbuf 16777216 -dscp 46
 ```
 The above commands will establish a port forwarding channel for port 8388/tcp as follows:
@@ -238,9 +249,9 @@ COMMANDS:
    help, h  Shows a list of commands or help for one command
 
 GLOBAL OPTIONS:
-   --localaddr value, -l value      local listen address (default: ":12948")
+   --localaddr value, -l value      local TCP listen address or Unix socket path (default: ":12948")
    --remoteaddr value, -r value     kcp server address, e.g. "host:29900" for a single port or "host:minport-maxport" for a port range (default: "vps:29900")
-   --key value                      pre-shared secret between client and server (default: "it's a secrect") [$KCPTUN_KEY]
+   --key value                      required private pre-shared key for both endpoints [$KCPTUN_KEY]
    --crypt value                    aes, aes-128, aes-128-gcm, aes-192, salsa20, blowfish, twofish, cast5, 3des, tea, xtea, xor, sm4, none, null (default: "aes")
    --mode value                     profiles: fast3, fast2, fast, normal, manual (default: "fast")
    --QPP                            enable Quantum Permutation Pads(QPP)
@@ -267,7 +278,7 @@ GLOBAL OPTIONS:
    --snmpperiod value               snmp collect period, in seconds (default: 60)
    --log value                      specify a log file to output, default goes to stderr
    --quiet                          to suppress the 'stream open/close' messages
-   --tcp                            to emulate a TCP connection(linux)
+   --tcp                            raw TCP on Linux (requires iptables or ip6tables and network capabilities)
    -c value                         config from json file, which will override the command from shell
    --pprof                          start profiling server on 127.0.0.1:6060
    --help, -h                       show help
@@ -289,7 +300,7 @@ COMMANDS:
 GLOBAL OPTIONS:
    --listen value, -l value         kcp server listen address, eg: "IP:29900" for a single port, "IP:minport-maxport" for port range (default: ":29900")
    --target value, -t value         target server address, or path/to/unix_socket (default: "127.0.0.1:12948")
-   --key value                      pre-shared secret between client and server (default: "it's a secrect") [$KCPTUN_KEY]
+   --key value                      required private pre-shared key for both endpoints [$KCPTUN_KEY]
    --crypt value                    aes, aes-128, aes-128-gcm, aes-192, salsa20, blowfish, twofish, cast5, 3des, tea, xtea, xor, sm4, none, null (default: "aes")
    --QPP                            enable Quantum Permutation Pads(QPP)
    --QPPCount value                 the prime number of pads to use for QPP: The more pads you use, the more secure the encryption. Each pad requires 256 bytes. (default: 61)
@@ -314,7 +325,7 @@ GLOBAL OPTIONS:
    --pprof                          start profiling server on 127.0.0.1:6060
    --log value                      specify a log file to output, default goes to stderr
    --quiet                          to suppress the 'stream open/close' messages
-   --tcp                            to emulate a TCP connection(linux)
+   --tcp                            raw TCP on Linux (requires iptables or ip6tables and network capabilities)
    -c value                         config from json file, which will override the command from shell
    --help, -h                       show help
    --version, -v                    print the version
@@ -348,7 +359,21 @@ Each new kcptun UDP/KCP session uses one randomly selected port from the range; 
 **Notes:**
 - Valid ranges are `1–65535` with `min <= max`.
 - Single-port usage still works: `IP:29900` (no hyphen).
-- Works with `--tcp` mode as well; the remote port is still chosen from the range before initializing the connection.
+- With `--tcp` the remote port is chosen before connecting.
+
+The optional raw TCP transport requires Linux, CAP_NET_RAW, CAP_NET_ADMIN
+and the appropriate command on PATH (`iptables` for IPv4, `ip6tables` for
+IPv6). For a wildcard listener or a dual-stack host, provide both commands.
+The program checks local prerequisites before listening. A local listener
+does not establish that the remote peer is reachable. Ordinary UDP operation
+does not require these commands or capabilities.
+
+Use `host:port` or `[IPv6]:port` for a TCP target or local listener. Use
+`./name` to disambiguate a Unix socket whose filename looks like an address.
+Unknown JSON fields, encryption methods and mode names are rejected.
+`manual` keeps explicit tuning values. The existing wire format uses the
+historical PBKDF2 parameters. Go's strict FIPS-only policy rejects them.
+Startup returns a configuration error without changing the key derivation.
 
 ### Rate Limit and Pacing
 
@@ -501,7 +526,7 @@ You can also specify
 in your client and server-side JSON configuration files. These two parameters must be identical on both sides.
 
 1. To achieve **effective quantum resistance**, specify at least **211** bytes in the `-key` parameter and ensure `-QPPCount` is at least **7**.
-2. Ensure that `-QPPCount` is **COPRIME (互素)** to **8** (or simply set it to a **PRIME** number) such as: 
+2. Choose a prime `-QPPCount`. Composite counts, including odd values such as 9, produce a warning. Examples include
 ```101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199... ```
 
 ### Memory Control
@@ -645,9 +670,10 @@ binaries defaulted to 30 seconds. Upgrade the VPS server and remove any explicit
 `"closewait": 30` (or set it to `0`) to avoid retaining a dead TCP connection.
 Upgrade both endpoints to include the smux and QPP half-close fixes.
 
-The vendored smux fork keeps unread data until the caller invokes `Close`, even
-when both directions have sent FIN. Do not overwrite this local fix with
-`go mod vendor` without checking the half-close regressions.
+The maintained smux fork in `internal/smux` keeps unread data until the caller
+invokes `Close`, even when both directions have sent FIN. Both vendor and
+module builds use the same transport code. Review [vendor notes](docs/vendor-notes.md)
+before refreshing the remaining platform bindings.
 
 Run the end-to-end regression suite with native binaries:
 
@@ -665,4 +691,9 @@ checksums only after every build succeeds. Add `docs/releases/vYYYYMMDD.md`, the
 push the matching `vYYYYMMDD` tag or `release/vYYYYMMDD` branch at the tested
 commit. A release branch lets maintainers publish through GitHub integrations
 which support branch updates. Existing tags and uploaded assets are not replaced.
-A manual workflow dispatch builds artifacts without publishing a release.
+Keep the Debian changelog and RPM Version aligned with the release notes.
+Run `./dist/linux/check-version.sh vYYYYMMDD` before tagging. After the
+archives are published, the same workflow calls the image build at the
+same commit and tags it with the release version and `latest`. Manually
+dispatching the binary workflow only builds artifacts. Manually dispatching
+the image workflow publishes a commit-specific tag.

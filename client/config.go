@@ -37,5 +37,5 @@ type Config struct {
 }
 
 func parseJSONConfig(config *Config, path string) error {
-	return std.ParseJSONConfig(config, path)
+	return std.ParseStartupConfig(config, path)
 }

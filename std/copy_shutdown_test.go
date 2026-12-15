@@ -3,7 +3,7 @@ package std
 import (
 	"bytes"
 	"errors"
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 	"io"
 	"net"
 	"sync"
