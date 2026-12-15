@@ -2,10 +2,39 @@ package std
 
 import (
 	"fmt"
+	"io/fs"
 	"log"
+	"math"
 	"net"
+	"os"
+	"strconv"
+	"strings"
 	"syscall"
 )
+
+func udpBufferSizes(requested int) (int, int) {
+	return linuxBufferSizes(os.DirFS("/proc/sys/net/core"), requested)
+}
+
+// Access is sometimes restricted in containers. A missing or invalid limit
+// in one direction must not prevent us from using the other. Linux still
+// clamps the request itself, and readback below records the actual sizes.
+func linuxBufferSizes(core fs.FS, requested int) (int, int) {
+	// Linux doubles buffer sizes internally in a signed 32-bit field.
+	requested = min(requested, math.MaxInt32/2)
+	size := func(name string) int {
+		data, err := fs.ReadFile(core, name)
+		if err != nil {
+			return requested
+		}
+		limit, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
+		if err != nil || limit == 0 {
+			return requested
+		}
+		return int(min(uint64(requested), limit))
+	}
+	return size("rmem_max"), size("wmem_max")
+}
 
 func reportSocketBuffers(target socketBufferTarget, requested int) {
 	var local net.Addr
@@ -49,11 +78,6 @@ func reportSocketBuffers(target socketBufferTarget, requested int) {
 func logSocketBuffers(local net.Addr, requested, receive, send int) {
 	// Linux doubles accepted values for bookkeeping. Divide the readback
 	// instead of doubling the request, which can overflow on 32-bit systems.
-	log.Printf("UDP buffers local=%v requested=%d SO_RCVBUF=%d SO_SNDBUF=%d (Linux reports doubled bytes)", local, requested, receive, send)
-	if receive/2 < requested {
-		log.Printf("warning: UDP receive buffer capped on %v, effective=%d bytes, check net.core.rmem_max", local, receive/2)
-	}
-	if send/2 < requested {
-		log.Printf("warning: UDP send buffer capped on %v, effective=%d bytes, check net.core.wmem_max", local, send/2)
-	}
+	log.Printf("UDP buffers local=%v requested=%d SO_RCVBUF=%d SO_SNDBUF=%d effective_rcv=%d effective_snd=%d",
+		local, requested, receive, send, receive/2, send/2)
 }

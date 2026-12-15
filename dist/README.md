@@ -13,7 +13,9 @@ These examples use smux v2 and leave QPP off on both ends. When using an
 existing peer, match its cipher, FEC, compression, smux version and QPP settings.
 To enable QPP on both ends, supply at least 211 bytes of key material and
 the same `qpp-count`. The examples request the default per-direction UDP
-buffers of 8 MiB on the client and 4 MiB on the server.
+buffers of 8 MiB on the client and 4 MiB on the server. Each new UDP socket
+adapts to local kernel limits. On Linux, receive and send limits are applied
+independently. No system settings are changed.
 
 | Installation | Client configuration | Server configuration |
 | --- | --- | --- |
