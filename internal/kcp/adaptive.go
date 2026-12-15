@@ -14,7 +14,9 @@ type sendControl struct {
 	una         uint32
 	retransmits uint64
 	queueDrop   bool
-	maxWindow   uint32        // zero when the user selected a fixed send window
+	maxWindow   uint32        // role limit, zero for a fixed send window
+	baseWindow  uint32        // socket-sized starting window
+	wireBytes   uint64        // full MTU plus the average cost of parity
 	pacer       *rate.Limiter // nil when the user selected a rate (including zero)
 	speed, peak uint32
 	unlimited   bool
@@ -36,8 +38,13 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 	s.adaptive = a
 	if window {
 		// Leave room for kernel accounting, parity and control traffic.
-		a.maxWindow = min(k.snd_wnd, uint32(max(4, budget/(3*mtu))))
-		k.snd_wnd = a.maxWindow
+		a.maxWindow = k.snd_wnd
+		a.baseWindow = min(k.snd_wnd, uint32(max(4, budget/(3*mtu))))
+		k.snd_wnd = a.baseWindow
+		a.wireBytes = uint64(mtu)
+		if fec := s.fecEncoder; fec != nil {
+			a.wireBytes = uint64((mtu*fec.shardSize + fec.dataShards - 1) / fec.dataShards)
+		}
 	}
 	if pacing {
 		// Start small sockets at roughly one buffer per 8 ms. A healthy
@@ -63,9 +70,33 @@ func (a *sendControl) limit() rate.Limit {
 	return rate.Limit(a.speed)
 }
 
+// A socket can drain repeatedly before an ACK arrives. With automatic
+// pacing, allow up to one RTT of paced data on a busy path.
+// Prefer the shortest sample from this interval so transient queueing
+// does not increase the window. The token bucket's burst stays unchanged.
+func (a *sendControl) growWindow(current, acked uint32, rtt int32) uint32 {
+	target := a.baseWindow
+	step := max(1, target/16)
+	if a.pacer != nil && !a.unlimited && rtt >= 0 {
+		flight := uint64(a.speed) * uint64(min(rtt, 1000)) / (1000 * a.wireBytes)
+		target = min(a.maxWindow, max(target, uint32(flight)))
+		if current >= a.baseWindow && target > current {
+			if acked < (current+1)/2 {
+				return current
+			}
+			if a.speed == a.peak {
+				step = current
+			}
+		}
+	} else if rtt < 0 && current >= target {
+		return current
+	}
+	return min(target, current+step)
+}
+
 // Sample on the existing KCP update clock, at most once per two RTTs
 // (100 ms to 1 s). Cut once per lossy interval. Only ACK progress permits
-// additive recovery, so an idle socket never earns a burst of new credit.
+// recovery, so an idle socket never earns a larger send window.
 func (s *UDPSession) adjustSend(now time.Time) {
 	a, k := s.adaptive, s.kcp
 	if a == nil || now.Before(a.next) {
@@ -73,16 +104,18 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	}
 	a.next = now.Add(min(time.Second, max(100*time.Millisecond, 2*time.Duration(k.rx_srtt)*time.Millisecond)))
 	loss := a.queueDrop || k.retransmits != a.retransmits
-	progress := k.snd_una != a.una
+	acked := k.snd_una - a.una
+	rtt := k.minRTT
+	k.minRTT = -1
 	a.queueDrop, a.retransmits, a.una = false, k.retransmits, k.snd_una
-	if !loss && !progress {
+	if !loss && acked == 0 {
 		return
 	}
 	if a.maxWindow > 0 {
 		if loss {
 			k.snd_wnd = max(min(4, a.maxWindow), k.snd_wnd/2)
 		} else {
-			k.snd_wnd = min(a.maxWindow, k.snd_wnd+max(1, a.maxWindow/16))
+			k.snd_wnd = a.growWindow(k.snd_wnd, acked, rtt)
 		}
 	}
 	if a.pacer != nil {

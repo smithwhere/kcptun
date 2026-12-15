@@ -233,6 +233,7 @@ func (h *segmentHeap) Has(sn uint32) bool {
 
 // KCP defines a single KCP connection
 type KCP struct {
+	minRTT                                 int32  // lowest regular ACK sample since the last send-control tick
 	retransmits                            uint64 // local to this conversation, including fast and early retries
 	conv, mtu, mss, state                  uint32
 	snd_una, snd_nxt, rcv_nxt              uint32
@@ -276,6 +277,7 @@ type ackItem struct {
 func NewKCP(conv uint32, output output_callback) *KCP {
 	kcp := new(KCP)
 	kcp.conv = conv
+	kcp.minRTT = -1
 	kcp.snd_wnd = IKCP_WND_SND
 	kcp.rcv_wnd = IKCP_WND_RCV
 	kcp.rmt_wnd = IKCP_WND_RCV
@@ -460,6 +462,10 @@ func (kcp *KCP) Send(buffer []byte) int {
 }
 
 func (kcp *KCP) update_ack(rtt int32) {
+	if kcp.minRTT < 0 || rtt < kcp.minRTT {
+		kcp.minRTT = rtt
+	}
+
 	// https://tools.ietf.org/html/rfc6298
 	var rto uint32
 	if kcp.rx_srtt == 0 {
