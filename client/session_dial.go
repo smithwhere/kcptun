@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 )
 
 type sessionResult struct {

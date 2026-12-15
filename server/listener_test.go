@@ -1,7 +1,7 @@
 package main
 
 import (
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 	"sync"
 	"testing"
 	"time"

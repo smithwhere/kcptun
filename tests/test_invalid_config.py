@@ -2,6 +2,7 @@
 """Verify bad CLI and JSON settings are rejected before serving connections."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,6 +24,7 @@ class InvalidConfigTests(unittest.TestCase):
                     config = {'localaddr': '127.0.0.1:0'}
                 else:
                     config = {'listen': '127.0.0.1:29900'}
+                config['key'] = 'loopback-regression-key'
                 config.update(settings)
                 command = [str(binary.resolve())]
                 if source == 'json':
@@ -32,7 +34,9 @@ class InvalidConfigTests(unittest.TestCase):
                 else:
                     for name, value in config.items():
                         flag = {'qpp': 'QPP', 'qpp-count': 'QPPCount'}.get(name, name)
-                        command.append(f'--{flag}={str(value).lower()}')
+                        if isinstance(value, bool):
+                            value = str(value).lower()
+                        command.append(f'--{flag}={value}')
                 try:
                     result = subprocess.run(command, stdout=subprocess.PIPE,
                                             stderr=subprocess.STDOUT, text=True,
@@ -57,6 +61,58 @@ class InvalidConfigTests(unittest.TestCase):
                 else:
                     self.assertIn(parameter.lower(), result.stdout.lower(), result.stdout)
                 self.assertNotIn('listening on:', result.stdout, result.stdout)
+
+    def test_endpoint_address_is_not_a_socket_filename(self):
+        for binary, field in ((args.client, 'localaddr'), (args.server, 'target')):
+            for addr in ('127.0.0.1', '::1', '[::1]', '127.0.0.1:', 'localhost:70000'):
+                with self.subTest(addr=addr):
+                    self.assert_rejected(binary, {field: addr}, field)
+
+    def test_reject_unsafe_keys_and_setting_typos(self):
+        for binary in (args.client, args.server):
+            for key in ('', '   ', "it's a secrect", 'PASSWORD'):
+                self.assert_rejected(binary, {'key': key}, 'pre-shared key')
+            self.assert_rejected(binary, {'crypt': 'aes-128-gmc'}, 'unknown crypt')
+            self.assert_rejected(binary, {'mode': 'fas3'}, 'unknown mode')
+
+    def test_missing_key_unknown_field_and_fips(self):
+        for binary in (args.client, args.server):
+            cases = [({}, 'pre-shared key'),
+                     ({'key': 'test-secret', 'qppcount': 9}, 'qppcount')]
+            # The Go runtime itself aborts before main on windows/386 in FIPS
+            # mode. The Windows CI matrix exports the target architecture.
+            if not (os.name == 'nt' and os.environ.get('GOARCH') == '386'):
+                cases.append(({'key': 'test-secret'}, 'FIPS'))
+            for fields, reason in cases:
+                with self.subTest(binary=binary, reason=reason), tempfile.TemporaryDirectory() as d:
+                    env = os.environ.copy()
+                    env.pop('KCPTUN_KEY', None)
+                    if reason == 'FIPS':
+                        env['GODEBUG'] = 'fips140=only'
+                    path = Path(d) / 'config.json'
+                    address = ('--localaddr=127.0.0.1:0' if binary == args.client
+                               else '--listen=127.0.0.1:29900')
+                    path.write_text(json.dumps(fields))
+                    result = subprocess.run([str(binary.resolve()), address, '-c', str(path)],
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            text=True, timeout=5, env=env)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(reason, result.stdout)
+                    self.assertNotIn('test-secret', result.stdout)
+                    self.assertNotIn('panic:', result.stdout)
+                    self.assertNotIn('listening on:', result.stdout)
+
+    def test_tcp_prerequisites_checked_before_listening(self):
+        for binary in (args.client, args.server):
+            addr = ('--localaddr=127.0.0.1:0' if binary == args.client
+                    else '--listen=127.0.0.1:29900')
+            result = subprocess.run([str(binary.resolve()), addr, '--key=test-secret', '--tcp'],
+                                    env=dict(os.environ, PATH=''), capture_output=True,
+                                    text=True, timeout=3)
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('--tcp:', output)
+            self.assertNotIn('listening on:', output)
 
     def test_malformed_tunnel_addresses_fail_before_listening(self):
         for binary, setting in ((args.client, 'remoteaddr'), (args.server, 'listen')):

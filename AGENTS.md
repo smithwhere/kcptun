@@ -39,6 +39,7 @@ The project follows a Client-Server architecture:
   - `snmp.go`: SNMP statistics logging.
   - `comp.go`: Compression helpers.
   - `qpp.go`: Quantum Permutation Pads helpers.
+- **`internal/`**: Maintained transport forks and worker isolation.
 - **`vendor/`**: Vendored dependencies.
 - **`assets/`**: Images and other static assets.
 - **Root**:
@@ -47,9 +48,9 @@ The project follows a Client-Server architecture:
   - `go.mod`: Go module definition.
 
 ## 4. Key Dependencies
-- **`github.com/xtaci/kcp-go/v5`**: The core KCP implementation in Go.
-- **`github.com/xtaci/smux`**: Stream multiplexing library (allows multiple TCP streams over one KCP session).
-- **`github.com/xtaci/tcpraw`**: Raw TCP packet emulation.
+- **`internal/kcp`**: The core KCP implementation in Go.
+- **`internal/smux`**: Stream multiplexing library (allows multiple TCP streams over one KCP session).
+- **`internal/tcpraw`**: Raw TCP packet emulation.
 - **`github.com/urfave/cli`**: Command-line interface library for parsing flags.
 - **`golang.org/x/crypto`**: Cryptographic primitives.
 
@@ -82,9 +83,11 @@ docker build -t kcptun .
 The image exposes ports `29900/udp` (Server) and `12948` (Client).
 
 ### Running
+
+Set the same private `KCPTUN_KEY` on each peer before starting.
 **Client:**
 ```bash
-./client_bin -r "KCP_SERVER_IP:4000" -l ":8388" -mode fast3
+./client_bin -r "KCP_SERVER_IP:4000" -l "127.0.0.1:8388" -mode fast3
 ```
 
 **Server:**

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
 func TestSocketBufferUDPReadback(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"syscall"
 	"testing"
 
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
 func TestIPv6DSCPTrafficClass(t *testing.T) {

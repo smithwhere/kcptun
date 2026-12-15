@@ -1,6 +1,7 @@
 #!/usr/bin/make -f
 
-VERSION := $(shell dpkg-parsechangelog --show-field Version)
+PACKAGE_VERSION := $(shell dpkg-parsechangelog --show-field Version)
+VERSION := $(shell echo "$(PACKAGE_VERSION)" | sed 's/-[^-]*$$//')
 LDFLAGS := -X main.VERSION=$(VERSION) -s -w
 
 # The Go linker strips DWARF with -s -w. There is no debug data for dwz.

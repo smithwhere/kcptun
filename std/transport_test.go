@@ -3,7 +3,7 @@ package std
 import (
 	"testing"
 
-	"github.com/xtaci/kcp-go/v5"
+	"github.com/smithwhere/kcptun/internal/kcp"
 )
 
 func TestValidateDSCP(t *testing.T) {
@@ -42,7 +42,10 @@ func TestValidateMTUBoundaries(t *testing.T) {
 		{"gcmFEC", "aes-128-gcm", 10, 3, 86},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			block, _ := SelectBlockCrypt(tt.crypt, make([]byte, 32))
+			block, err := SelectBlockCrypt(tt.crypt, make([]byte, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, mtu := range []int{-1, 0, tt.minimum - 1, tt.minimum, 1350, 1500, 1501} {
 				invalid := mtu < tt.minimum || mtu > 1500
 				if err := ValidateMTU(mtu, block, tt.data, tt.parity); (err != nil) != invalid {

@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 	"sync"
 	"sync/atomic"
 	"testing"

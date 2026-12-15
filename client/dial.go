@@ -31,9 +31,9 @@ import (
 	"strings"
 
 	"github.com/pkg/errors"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
+	"github.com/smithwhere/kcptun/internal/tcpraw"
 	"github.com/smithwhere/kcptun/std"
-	kcp "github.com/xtaci/kcp-go/v5"
-	"github.com/xtaci/tcpraw"
 )
 
 // Check static address errors at startup without resolving DNS. A hostname
@@ -89,28 +89,34 @@ func dialContext(ctx context.Context, config *Config, block kcp.BlockCrypt) (*kc
 			return nil, errors.Wrap(err, "tcpraw.Dial()")
 		}
 
-		udpaddr, err := net.ResolveUDPAddr("udp", remoteAddr)
-		if err != nil {
-			conn.Close()
-			return nil, errors.WithStack(err)
-		}
-
-		var convid uint32
-		if err := binary.Read(rand.Reader, binary.LittleEndian, &convid); err != nil {
-			conn.Close()
-			return nil, errors.Wrap(err, "read convid")
-		}
-
-		kcpConn, err := kcp.NewConn4(convid, udpaddr, block, config.DataShard, config.ParityShard, true, conn)
-		if err != nil {
-			conn.Close()
-			return nil, errors.Wrap(err, "kcp.NewConn4()")
-		}
-		return kcpConn, nil
+		return newTCPSession(conn, remoteAddr, config, block)
 	}
 
 	// Otherwise fall back to the standard UDP dialing path.
 	return kcp.DialWithOptions(remoteAddr, block, config.DataShard, config.ParityShard)
+}
+
+func newTCPSession(conn net.PacketConn, remoteAddr string, config *Config, block kcp.BlockCrypt) (*kcp.UDPSession, error) {
+	// Match tcpraw.ReadFrom, including the IPv6 zone. KCP checks the source
+	// against this address before passing replies to the session.
+	peer, err := net.ResolveTCPAddr("tcp", remoteAddr)
+	if err != nil {
+		conn.Close()
+		return nil, errors.WithStack(err)
+	}
+
+	var convid uint32
+	if err := binary.Read(rand.Reader, binary.LittleEndian, &convid); err != nil {
+		conn.Close()
+		return nil, errors.Wrap(err, "read convid")
+	}
+
+	kcpConn, err := kcp.NewConn4(convid, peer, block, config.DataShard, config.ParityShard, true, conn)
+	if err != nil {
+		conn.Close()
+		return nil, errors.Wrap(err, "kcp.NewConn4()")
+	}
+	return kcpConn, nil
 }
 
 func resolveRemote(ctx context.Context, resolver *net.Resolver, host string, port uint64) (string, error) {

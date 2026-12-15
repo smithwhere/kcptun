@@ -48,3 +48,6 @@ func DialContext(ctx context.Context, network, address string) (*TCPConn, error)
 func Listen(network, address string) (*TCPConn, error) {
 	return nil, errors.New("os not supported")
 }
+
+// CheckSupport reports the platform error before the local listener starts.
+func CheckSupport(string) error { return errors.New("raw TCP requires Linux") }

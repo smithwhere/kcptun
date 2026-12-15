@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 )
 
 type delayedSynReturn struct {

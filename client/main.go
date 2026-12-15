@@ -24,7 +24,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha1"
 	"fmt"
 	"io"
 	"log"
@@ -35,20 +34,15 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/pbkdf2"
-
-	"github.com/fatih/color"
 	"github.com/pkg/errors"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
+	"github.com/smithwhere/kcptun/internal/smux"
 	"github.com/smithwhere/kcptun/std"
 	"github.com/urfave/cli"
-	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/qpp"
-	"github.com/xtaci/smux"
 )
 
 const (
-	// SALT is used as the PBKDF2 salt while deriving the shared session key.
-	SALT = "kcp-go"
 	// maxSmuxVer guards against negotiating unsupported smux protocol versions.
 	maxSmuxVer = 2
 	// scavengePeriod defines how frequently expired sessions are purged.
@@ -80,7 +74,7 @@ func main() {
 		cli.StringFlag{
 			Name:  "localaddr,l",
 			Value: ":12948",
-			Usage: "local listen address",
+			Usage: "local TCP listen address or Unix socket path",
 		},
 		cli.StringFlag{
 			Name:  "remoteaddr, r",
@@ -89,8 +83,7 @@ func main() {
 		},
 		cli.StringFlag{
 			Name:   "key",
-			Value:  "it's a secrect",
-			Usage:  "pre-shared secret between client and server",
+			Usage:  "required private pre-shared key for both endpoints",
 			EnvVar: "KCPTUN_KEY",
 		},
 		cli.StringFlag{
@@ -243,7 +236,7 @@ func main() {
 		},
 		cli.BoolFlag{
 			Name:  "tcp",
-			Usage: "to emulate a TCP connection(linux)",
+			Usage: "raw TCP on Linux (requires iptables or ip6tables and network capabilities)",
 		},
 		cli.StringFlag{
 			Name:  "c",
@@ -302,8 +295,13 @@ func main() {
 		if config.Conn <= 0 || config.Conn > 65535 {
 			log.Fatal("conn must be between 1 and 65535")
 		}
-		if _, err := parseRemoteAddress(config.RemoteAddr); err != nil {
+		mp, err := parseRemoteAddress(config.RemoteAddr)
+		if err != nil {
 			return err
+		}
+		network, err := std.EndpointNetwork(config.LocalAddr, true)
+		if err != nil {
+			return fmt.Errorf("localaddr: %w", err)
 		}
 		checkError(validateExpiry(config.AutoExpire, config.ScavengeTTL))
 		checkError(std.ValidateSockBuf(config.SockBuf))
@@ -311,59 +309,23 @@ func main() {
 		checkError(std.ValidateDSCP(config.DSCP))
 		checkError(std.ValidateCloseWait(config.CloseWait))
 		checkError(std.ValidateFECParams(config.DataShard, config.ParityShard))
-		_, err := std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
+		_, err = std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
 		checkError(err)
-		if config.QPP {
-			_, err := std.ValidateQPPParams(config.QPPCount, config.Key)
-			checkError(err)
-		}
-
-		if config.RateLimit < 0 {
-			log.Printf("ratelimit %d is negative, falling back to 0", config.RateLimit)
-			config.RateLimit = 0
-		}
-		checkError(std.ValidateRateLimit(config.RateLimit))
-		checkError(std.ValidateSnmpPeriod(config.SnmpLog, config.SnmpPeriod))
-
-		// Redirect logs when the user supplied a dedicated log file.
-		if config.Log != "" {
-			f, err := os.OpenFile(config.Log, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
-			checkError(err)
-			defer f.Close()
-			log.SetOutput(f)
-		}
-
-		// Apply mode presets using the shared configuration helper.
-		config.ApplyMode()
-
-		// Derive the shared encryption key and prepare the block cipher.
-		log.Println("initiating key derivation")
-		pass := pbkdf2.Key([]byte(config.Key), []byte(SALT), 4096, 32, sha1.New)
-		log.Println("key derivation done")
-		block, effectiveCrypt := std.SelectBlockCrypt(config.Crypt, pass)
-		config.Crypt = effectiveCrypt
-		checkError(std.ValidateMTU(config.MTU, block, config.DataShard, config.ParityShard))
+		restoreLog, err := std.RedirectLog(config.Log)
+		checkError(err)
+		defer restoreLog()
+		block, err := config.PrepareTransport(mp.Host)
+		checkError(err)
 
 		log.Println("version:", VERSION)
-		var listener net.Listener
-		var isUnix bool
-		if _, _, err := net.SplitHostPort(config.LocalAddr); err != nil {
-			isUnix = true
-		}
-		if isUnix {
-			addr, err := net.ResolveUnixAddr("unix", config.LocalAddr)
-			checkError(err)
-			listener, err = net.ListenUnix("unix", addr)
-			checkError(err)
-		} else {
-			addr, err := net.ResolveTCPAddr("tcp", config.LocalAddr)
-			checkError(err)
-			listener, err = net.ListenTCP("tcp", addr)
-			checkError(err)
-		}
+		listener, err := net.Listen(network, config.LocalAddr)
+		checkError(err)
 
 		log.Println("smux version:", config.SmuxVer)
 		log.Println("listening on:", listener.Addr())
+		if config.TCP {
+			log.Println("local listener ready, remote TCP connection pending")
+		}
 		log.Println("encryption:", config.Crypt)
 		log.Println("QPP:", config.QPP)
 		log.Println("QPP Count:", config.QPPCount)
@@ -390,21 +352,9 @@ func main() {
 		log.Println("tcp:", config.TCP)
 		log.Println("pprof:", config.Pprof)
 
-		// Validate QPP parameters so we can warn about unsafe combinations early.
-		if config.QPP {
-			suggestions, err := std.ValidateQPPParams(config.QPPCount, config.Key)
-			if err != nil {
-				log.Fatal(err)
-			}
-			for _, msg := range suggestions {
-				color.Red(msg)
-			}
-		}
-
 		// Ensure scavenger TTL does not exceed the auto-expire window.
 		if config.AutoExpire != 0 && config.ScavengeTTL > config.AutoExpire {
-			color.Red("WARNING: scavengettl is bigger than autoexpire, connections may race hard to use bandwidth.")
-			color.Red("Try limiting scavengettl to a smaller value.")
+			log.Print("WARNING: scavengettl exceeds autoexpire. Consider lowering scavengettl.")
 		}
 
 		// Guard against negotiating unsupported smux protocol versions.

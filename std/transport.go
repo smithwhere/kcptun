@@ -3,7 +3,7 @@ package std
 import (
 	"fmt"
 
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
 // ValidateDSCP leaves the low two bits of the traffic class for ECN.

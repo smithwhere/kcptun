@@ -81,6 +81,8 @@ class CloseNotificationTests(unittest.TestCase):
                     dist = Path(__file__).resolve().parents[1] / 'dist'
                     server = json.loads((dist / 'server.json.example').read_text(encoding='utf-8'))
                     client = json.loads((dist / 'local.json.example').read_text(encoding='utf-8'))
+                    # Installed examples intentionally contain rejected placeholders.
+                    server['key'] = client['key'] = common['key']
                 else:
                     server, client = common.copy(), common.copy()
                 server.update(listen=f'127.0.0.1:{udp_port}',

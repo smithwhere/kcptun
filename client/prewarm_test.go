@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	kcp "github.com/xtaci/kcp-go/v5"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
 	"io"
 	"net"
 	"sync"
@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 )
 
 func testSession(t *testing.T) *smux.Session {

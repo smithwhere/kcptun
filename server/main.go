@@ -23,7 +23,6 @@
 package main
 
 import (
-	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -32,23 +31,19 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/pbkdf2"
-
-	"github.com/fatih/color"
+	kcp "github.com/smithwhere/kcptun/internal/kcp"
+	"github.com/smithwhere/kcptun/internal/smux"
+	"github.com/smithwhere/kcptun/internal/tcpraw"
 	"github.com/smithwhere/kcptun/std"
 	"github.com/urfave/cli"
-	kcp "github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/qpp"
-	"github.com/xtaci/smux"
-	"github.com/xtaci/tcpraw"
 )
 
 const (
-	// SALT is used as the PBKDF2 salt while deriving the shared session key.
-	SALT = "kcp-go"
 	// maxSmuxVer guards against negotiating unsupported smux protocol versions.
 	maxSmuxVer = 2
 )
@@ -60,11 +55,6 @@ func smuxVersionFlag() cli.IntFlag {
 		Usage: "specify smux version, available 1,2",
 	}
 }
-
-const (
-	TGT_UNIX = iota
-	TGT_TCP
-)
 
 // VERSION is populated via build flags when packaging official binaries.
 var VERSION = "SELFBUILD"
@@ -92,8 +82,7 @@ func main() {
 		},
 		cli.StringFlag{
 			Name:   "key",
-			Value:  "it's a secrect",
-			Usage:  "pre-shared secret between client and server",
+			Usage:  "required private pre-shared key for both endpoints",
 			EnvVar: "KCPTUN_KEY",
 		},
 		cli.StringFlag{
@@ -236,7 +225,7 @@ func main() {
 		},
 		cli.BoolFlag{
 			Name:  "tcp",
-			Usage: "to emulate a TCP connection(linux)",
+			Usage: "raw TCP on Linux (requires iptables or ip6tables and network capabilities)",
 		},
 		cli.StringFlag{
 			Name:  "c",
@@ -296,36 +285,15 @@ func main() {
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}
-		if config.QPP {
-			_, err := std.ValidateQPPParams(config.QPPCount, config.Key)
-			checkError(err)
+		config.targetNetwork, err = std.EndpointNetwork(config.Target, false)
+		if err != nil {
+			return fmt.Errorf("target: %w", err)
 		}
-
-		if config.RateLimit < 0 {
-			log.Printf("ratelimit %d is negative, falling back to 0", config.RateLimit)
-			config.RateLimit = 0
-		}
-		checkError(std.ValidateRateLimit(config.RateLimit))
-		checkError(std.ValidateSnmpPeriod(config.SnmpLog, config.SnmpPeriod))
-
-		// Redirect logs when the user supplied a dedicated log file.
-		if config.Log != "" {
-			f, err := os.OpenFile(config.Log, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
-			checkError(err)
-			defer f.Close()
-			log.SetOutput(f)
-		}
-
-		// Apply mode presets using the shared configuration helper.
-		config.ApplyMode()
-
-		// Derive the shared session key from the pre-shared secret.
-		log.Println("initiating key derivation")
-		pass := pbkdf2.Key([]byte(config.Key), []byte(SALT), 4096, 32, sha1.New)
-		log.Println("key derivation done")
-		block, effectiveCrypt := std.SelectBlockCrypt(config.Crypt, pass)
-		config.Crypt = effectiveCrypt
-		checkError(std.ValidateMTU(config.MTU, block, config.DataShard, config.ParityShard))
+		restoreLog, err := std.RedirectLog(config.Log)
+		checkError(err)
+		defer restoreLog()
+		block, err := config.PrepareTransport(strings.Trim(mp.Host, "[]"))
+		checkError(err)
 
 		log.Println("version:", VERSION)
 		log.Println("smux version:", config.SmuxVer)
@@ -352,15 +320,6 @@ func main() {
 		log.Println("quiet:", config.Quiet)
 		log.Println("tcp:", config.TCP)
 
-		if config.QPP {
-			suggestions, err := std.ValidateQPPParams(config.QPPCount, config.Key)
-			if err != nil {
-				log.Fatal(err)
-			}
-			for _, msg := range suggestions {
-				color.Red(msg)
-			}
-		}
 		// Guard against negotiating unsupported smux protocol versions.
 		if config.SmuxVer > maxSmuxVer {
 			log.Fatal("unsupported smux version:", config.SmuxVer)
@@ -487,11 +446,6 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 // handleMux drives a single KCP session: it accepts smux streams and forwards
 // each stream to the configured TCP or UNIX target.
 func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
-	// Determine whether the upstream target is TCP or a UNIX socket path.
-	targetType := TGT_TCP
-	if _, _, err := net.SplitHostPort(config.Target); err != nil {
-		targetType = TGT_UNIX
-	}
 	log.Println("smux version:", config.SmuxVer, "on connection:", conn.LocalAddr(), "->", conn.RemoteAddr())
 
 	smuxConfig, err := std.BuildSmuxConfig(
@@ -525,18 +479,7 @@ func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
 		}
 
 		go func(p1 *smux.Stream) {
-			var p2 net.Conn
-			var err error
-
-			// Use timeout to prevent indefinite hanging when target is unreachable
-			const dialTimeout = 10 * time.Second
-			switch targetType {
-			case TGT_TCP:
-				p2, err = net.DialTimeout("tcp", config.Target, dialTimeout)
-			case TGT_UNIX:
-				p2, err = net.DialTimeout("unix", config.Target, dialTimeout)
-			}
-
+			p2, err := net.DialTimeout(config.targetNetwork, config.Target, 10*time.Second)
 			if err != nil {
 				log.Println(err)
 				p1.Close()

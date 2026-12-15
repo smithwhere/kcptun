@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 )
 
 // prewarmSlot dials without holding the slot lock, allowing a request to

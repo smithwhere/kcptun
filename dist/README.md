@@ -3,6 +3,12 @@
 Start with [local.json.example](local.json.example) and [server.json.example](server.json.example).
 Replace `PASSWORD` with the same private key on both ends, choose the intended
 bind and target addresses, and restrict access to the configuration files.
+Startup rejects the example value, the historical built-in key and blank
+keys. JSON overrides the command line and environment, so remove the example
+key field if you supply `KCPTUN_KEY`. The optional Linux `--tcp` transport
+needs CAP_NET_RAW, CAP_NET_ADMIN and `iptables` (IPv4) or `ip6tables` (IPv6)
+on PATH. The default UDP transport needs none of these.
+
 These examples use smux v2 and leave QPP off on both ends. When using an
 existing peer, match its cipher, FEC, compression, smux version and QPP settings.
 To enable QPP on both ends, supply at least 211 bytes of key material and

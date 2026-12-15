@@ -2,7 +2,7 @@ package std
 
 import (
 	"fmt"
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 	"net"
 	"strconv"
 	"testing"

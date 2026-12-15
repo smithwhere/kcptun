@@ -54,7 +54,7 @@ func ValidateQPPParams(count int, key string) ([]string, error) {
 		warnings = append(warnings, fmt.Sprintf("QPP Warning: QPPCount %d, required %d at least", count, minPads))
 	}
 
-	if new(big.Int).GCD(nil, nil, big.NewInt(int64(count)), big.NewInt(qppPower)).Int64() != 1 {
+	if !big.NewInt(int64(count)).ProbablyPrime(0) {
 		warnings = append(warnings, fmt.Sprintf("QPP Warning: QPPCount %d, choose a prime number for security", count))
 	}
 

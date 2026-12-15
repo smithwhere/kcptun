@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtaci/smux"
+	"github.com/smithwhere/kcptun/internal/smux"
 )
 
 // Receiving both FINs must not discard bytes which the application has not read.

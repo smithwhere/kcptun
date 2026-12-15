@@ -41,9 +41,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/coreos/go-iptables/iptables"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+	"github.com/smithwhere/kcptun/internal/iptables"
 )
 
 var (

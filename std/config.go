@@ -24,6 +24,7 @@ package std
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -100,7 +101,10 @@ func (c *BaseConfig) ApplyMode() bool {
 
 // Check the decoder's raw value before encoding/json can silently replace
 // invalid bytes in a key or accept null while leaving all defaults in place.
-type configObject struct{ dst any }
+type configObject struct {
+	dst    any
+	strict bool
+}
 
 func (c configObject) UnmarshalJSON(data []byte) error {
 	if len(data) == 0 || data[0] != '{' {
@@ -109,11 +113,26 @@ func (c configObject) UnmarshalJSON(data []byte) error {
 	if !utf8.Valid(data) {
 		return fmt.Errorf("invalid JSON config: invalid UTF-8")
 	}
+	if c.strict {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode(c.dst)
+	}
 	return json.Unmarshal(data, c.dst)
 }
 
 // ParseJSONConfig loads one UTF-8 JSON object, optionally prefixed by a BOM.
 func ParseJSONConfig(config interface{}, path string) error {
+	return parseJSONConfig(config, path, false)
+}
+
+// ParseStartupConfig rejects misspelled fields in executable configuration.
+// ParseJSONConfig remains permissive for callers reading extended objects.
+func ParseStartupConfig(config any, path string) error {
+	return parseJSONConfig(config, path, true)
+}
+
+func parseJSONConfig(config any, path string, strict bool) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -126,7 +145,7 @@ func ParseJSONConfig(config interface{}, path string) error {
 		reader.Discard(len(bom))
 	}
 	decoder := json.NewDecoder(reader)
-	if err := decoder.Decode(&configObject{dst: config}); err != nil {
+	if err := decoder.Decode(&configObject{dst: config, strict: strict}); err != nil {
 		return err
 	}
 

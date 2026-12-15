@@ -24,7 +24,7 @@
 
 package std
 
-import "github.com/xtaci/tcpraw"
+import "github.com/smithwhere/kcptun/internal/tcpraw"
 
 func postProcess() {
 	tcpraw.IPTablesReset()

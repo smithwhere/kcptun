@@ -7,6 +7,7 @@ on:
       - 'dist/linux/**'
       - 'dist/*.json.example'
       - 'go.mod'
+      - 'docs/releases/**'
   workflow_dispatch:
 
 permissions:
@@ -20,6 +21,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check package versions against release notes
+        run: ./dist/linux/check-version.sh
       - name: Export tracked sources
         run: git archive --format=tar -o "$RUNNER_TEMP/source.tar" HEAD
       - name: Build Debian package and check its contents
@@ -35,12 +38,14 @@ jobs:
           mkdir /tmp/source
           cd /tmp/source
           tar -xf /source.tar
+          expected=$(./dist/linux/check-version.sh)
           cp -a dist/linux/debian .
           GOPROXY=off dpkg-buildpackage -b -us -uc
+          test "$(dpkg-deb -f ../kcptun_*.deb Version)" = "$(dpkg-parsechangelog --show-field Version)"
           dpkg-deb -x ../kcptun_*.deb /tmp/package
           cd /tmp/package
           for role in client server; do
-            "usr/bin/kcptun-$role" --version
+            test "$("./usr/bin/kcptun-$role" --version)" = "kcptun version $expected"
             unit=$(find . -name "kcptun-$role.service" -print -quit)
             grep -Fx "ExecStart=/usr/bin/kcptun-$role -c /etc/kcptun-$role.json" "$unit"
           done
@@ -50,18 +55,25 @@ jobs:
       - name: Build RPM packages and check their contents
         run: |
           docker run --rm -i -v "$RUNNER_TEMP/source.tar:/source.tar:ro" fedora:44 bash -euo pipefail <<'SCRIPT'
-          dnf install -y --setopt=install_weak_deps=False rpm-build systemd-rpm-macros golang tar gzip
+          dnf install -y --setopt=install_weak_deps=False rpm-build systemd-rpm-macros golang tar gzip cpio
           mkdir /tmp/source
           cd /tmp/source
           tar -xf /source.tar
           spec=dist/linux/kcptun.spec.rpm
           version=$(rpmspec -q --srpm --qf '%{VERSION}' "$spec")
+          test "$version" = "$(./dist/linux/check-version.sh)"
           sources=$(rpm --eval '%{_sourcedir}')
           mkdir -p "$sources"
           tar --transform "s,^,kcptun-$version/," -czf "$sources/kcptun-$version.tar.gz" .
           GOPROXY=off rpmbuild -bb "$spec"
           for role in client server; do
-            rpm -qlp "$(rpm --eval '%{_rpmdir}')"/*/kcptun-"$role"-*.rpm > "/tmp/$role.files"
+            packages=("$(rpm --eval '%{_rpmdir}')"/*/kcptun-"$role"-*.rpm)
+            test "${#packages[@]}" = 1
+            test "$(rpm -qp --qf '%{VERSION}' "${packages[0]}")" = "$version"
+            rpm -qlp "${packages[0]}" > "/tmp/$role.files"
+            mkdir -p "/tmp/pkg-$role"
+            rpm2cpio "${packages[0]}" | (cd "/tmp/pkg-$role" && cpio -idm --quiet)
+            test "$("/tmp/pkg-$role/usr/bin/kcptun-$role" --version)" = "kcptun version $version"
             grep -Fx "/usr/bin/kcptun-$role" "/tmp/$role.files"
             grep -Fx "/etc/kcptun/$role.json" "/tmp/$role.files"
             grep -Fx "/usr/lib/systemd/system/kcptun-$role.service" "/tmp/$role.files"
