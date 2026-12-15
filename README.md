@@ -404,13 +404,22 @@ both options starts at 32 packets and 16 MiB/s. Passing `--sndwnd 64` fixes
 the window at 64 while retaining automatic pacing. The UDP startup log
 shows the actual budget, initial settings and which controls are automatic.
 
+On a busy, higher-latency path, a small local socket can drain many times
+before the first acknowledgment returns. When both controls are automatic
+and pacing is active on a small socket, the send window can grow beyond its
+initial value. The sender estimates one round trip of data from its pacing
+rate and the shortest recent ACK delay (up to 1 s), allowing for FEC parity.
+Growth requires ACK progress covering at least half the current window,
+stays within the role's default window, and leaves the burst size unchanged.
+
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. On loss it halves
 the automatic window and pacing rate once per interval. An unlimited session
 uses a finite reference rate of 128 times the buffer size per second, capped
-at 1 GiB/s, before the first reduction. Each clean interval with new ACKs
-restores about one sixteenth of the initial settings. Idle sessions do not
-recover until data is acknowledged. A healthy large socket returns to unlimited
+at 1 GiB/s, before the first reduction. After loss, clean intervals with
+new ACKs gradually restore the rate and window. At full pacing speed the
+window can double per interval up to the estimated target. Idle sessions
+do not recover until data is acknowledged. A healthy large socket returns to unlimited
 pacing. A shared listener's receive drop count cannot identify a single sender
 and is excluded from this calculation.
 

@@ -121,3 +121,63 @@ func TestAdaptiveIsolationAndCooldown(t *testing.T) {
 		t.Fatal("healthy large socket did not regain unlimited pacing")
 	}
 }
+
+func TestAdaptivePacedFlightWindow(t *testing.T) {
+	s := &UDPSession{kcp: NewKCP(1, nil)}
+	s.SetWindowSize(1024, 1024)
+	s.fecEncoder = newFECEncoder(10, 3, 0)
+	s.EnableAdaptiveSend(128<<10, 1350, true, true)
+	p := s.rateLimiter.Load().(*rate.Limiter)
+	burst := p.Burst()
+	now := time.Now()
+	tick := func(acked uint32, rtt int32) {
+		now = now.Add(time.Second)
+		s.kcp.snd_una += acked
+		s.kcp.update_ack(rtt)
+		s.kcp.update_ack(rtt + 100) // A slower queued sample must not inflate the target.
+		s.adjustSend(now)
+	}
+	tick(1, 40)
+	if s.kcp.snd_wnd != 32 {
+		t.Fatal("a single small request grew the window")
+	}
+	for range 10 {
+		tick(s.kcp.snd_wnd, 40)
+	}
+	// One paced RTT in flight, excluding parity and respecting the role ceiling.
+	want := uint32((16 << 20) * 40 * 10 / (1000 * 1350 * 13))
+	if s.kcp.snd_wnd != want || p.Burst() != burst {
+		t.Fatalf("flight=%d want=%d, burst=%d want=%d", s.kcp.snd_wnd, want, p.Burst(), burst)
+	}
+	s.kcp.retransmits++
+	tick(want, 40)
+	if s.kcp.snd_wnd != want/2 || p.Limit() != 8<<20 {
+		t.Fatal("loss did not reduce flight and pacing")
+	}
+	tick(want, 0)
+	if s.kcp.snd_wnd != 32 {
+		t.Fatal("short path retained excessive flight")
+	}
+}
+
+func TestAdaptiveFlightRequiresBoundedPacing(t *testing.T) {
+	for _, rateOn := range []bool{false, true} {
+		s := &UDPSession{kcp: NewKCP(1, nil)}
+		s.SetWindowSize(128, 512)
+		s.SetRateLimit(0)
+		s.EnableAdaptiveSend(128<<10, 1350, true, rateOn)
+		now := time.Now()
+		for n := 1; n <= 5; n++ {
+			s.kcp.snd_una += 200
+			s.kcp.update_ack(1000)
+			s.adjustSend(now.Add(time.Duration(n) * time.Second))
+		}
+		want := uint32(32)
+		if rateOn {
+			want = 128
+		}
+		if s.kcp.snd_wnd != want {
+			t.Errorf("pacing=%t: flight=%d, want %d", rateOn, s.kcp.snd_wnd, want)
+		}
+	}
+}
