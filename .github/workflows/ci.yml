@@ -125,7 +125,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        include:
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-15-intel
+            arch: amd64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -139,6 +143,7 @@ jobs:
       - name: Run native macOS socket and tunnel tests
         run: |
           test "$(uname -s)" = Darwin
+          test "$(go env GOARCH)" = "${{ matrix.arch }}"
           go version
           go test -mod=vendor -v -count=1 -timeout 180s ./std ./internal/kcp ./client ./server
           go test -mod=vendor -v -count=1 -timeout 180s -tags=integration ./tests
