@@ -17,6 +17,11 @@ buffers of 8 MiB on the client and 4 MiB on the server. Each new UDP socket
 adapts to local kernel limits. On Linux, receive and send limits are applied
 independently. No system settings are changed.
 
+The examples explicitly set `sndwnd` and `ratelimit`, so their existing send
+settings stay fixed. Remove either field to let kcptun automatically adjust
+that setting for UDP. Remove both for automatic window sizing and pacing.
+An explicit `"ratelimit": 0` disables pacing.
+
 | Installation | Client configuration | Server configuration |
 | --- | --- | --- |
 | Debian or standalone Linux units | `/etc/kcptun-client.json` | `/etc/kcptun-server.json` |

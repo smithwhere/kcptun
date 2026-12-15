@@ -116,6 +116,12 @@ attempts fail for lack of space, kcptun keeps the existing buffer and logs a
 warning. Other setup errors close the affected connection or abort listener
 startup.
 
+For [automatic UDP sending](#rate-limit-and-pacing), omit both `sndwnd` and
+`ratelimit` in the JSON file and on the command line. Either option can still
+be set independently. The wire format and the peer's settings are unchanged.
+
+**UDP 自动调节** 省略 `sndwnd` 和 `ratelimit` 时，客户端和服务端根据实际缓冲区、重传和发送队列丢包分别调节每条连接。显式配置其中一项只会固定该项。显式设置 `ratelimit=0` 会关闭自动限速。
+
 Set the same private key on both endpoints before using these examples.
 Generate it once (for example with `openssl rand -hex 32`) and transfer it
 securely. Set `KCPTUN_KEY` in each process environment or put `key` in a
@@ -264,8 +270,8 @@ GLOBAL OPTIONS:
    --autoexpire value               set auto expiration time(in seconds) for a single UDP connection, 0 to disable (default: 0)
    --scavengettl value              set how long an expired connection can live (in seconds) (default: 600)
    --mtu value                      set maximum transmission unit for UDP packets (default: 1350)
-   --ratelimit value                set maximum outgoing speed (in bytes per second) for a single KCP connection, 0 to disable. Also known as packet pacing. (default: 0)
-   --sndwnd value                   set send window size(num of packets) (default: 128)
+   --ratelimit value                outgoing bytes/s per KCP session (omitted: adaptive UDP pacing, explicit 0: unlimited) (default: 0)
+   --sndwnd value                   send window in packets (omitted: adaptive UDP window) (default: 128)
    --rcvwnd value                   set receive window size(num of packets) (default: 512)
    --datashard value, --ds value    set reed-solomon erasure coding - datashard (default: 10)
    --parityshard value, --ps value  set reed-solomon erasure coding - parityshard (default: 3)
@@ -310,8 +316,8 @@ GLOBAL OPTIONS:
    --QPPCount value                 the prime number of pads to use for QPP: The more pads you use, the more secure the encryption. Each pad requires 256 bytes. (default: 61)
    --mode value                     profiles: fast3, fast2, fast, normal, manual (default: "fast")
    --mtu value                      set maximum transmission unit for UDP packets (default: 1350)
-   --ratelimit value                set maximum outgoing speed (in bytes per second) for a single KCP connection, 0 to disable. Also known as packet pacing. (default: 0)
-   --sndwnd value                   set send window size(num of packets) (default: 1024)
+   --ratelimit value                outgoing bytes/s per KCP session (omitted: adaptive UDP pacing, explicit 0: unlimited) (default: 0)
+   --sndwnd value                   send window in packets (omitted: adaptive UDP window) (default: 1024)
    --rcvwnd value                   set receive window size(num of packets) (default: 1024)
    --datashard value, --ds value    set reed-solomon erasure coding - datashard (default: 10)
    --parityshard value, --ps value  set reed-solomon erasure coding - parityshard (default: 3)
@@ -381,15 +387,36 @@ Startup returns a configuration error without changing the key derivation.
 
 ### Rate Limit and Pacing
 
-kcptun supports userspace packet pacing to smooth out data transmission.
+UDP sessions automatically adjust their send window and pacing when
+`sndwnd` and `ratelimit` are omitted. Each session starts from the smaller
+of the two local socket buffers. On Linux, macOS, FreeBSD and Windows the
+values are read back from the socket. If readback fails, kcptun uses the
+buffer setup results. A listener supplies its budget to each accepted session.
 
-**Why use it?**
+| Setting | Omitted | Explicit CLI or JSON value |
+| --- | --- | --- |
+| `sndwnd` | Start with one packet per three MTUs of buffer space, bounded by 4 and the role's default window (128 client, 1024 server) | Keep the configured send window. Zero keeps the KCP default. |
+| `ratelimit` | Pace small sockets at 128 times the buffer size per second, with a 1 MiB/s floor. Healthy sockets of at least 1 MiB start unlimited. | Use a fixed rate in bytes/s per session. Zero disables pacing. |
 
-Without pacing, KCP may send data in large bursts (micro-bursts). These sudden spikes can overflow the network interface card (NIC) buffers or the OS kernel's UDP buffer, causing **local packet drops** before the data even leaves your server. This is especially common on high-speed links or restricted environments.
+Each explicit option disables only its own adjustment. JSON takes precedence
+over the CLI. For example, with a 128 KiB buffer and 1350-byte MTU, omitting
+both options starts at 32 packets and 16 MiB/s. Passing `--sndwnd 64` fixes
+the window at 64 while retaining automatic pacing. The UDP startup log
+shows the actual budget, initial settings and which controls are automatic.
 
-**How to use:**
+The sender checks for KCP retransmissions and local send queue drops every
+two smoothed round trips, bounded to 100 ms through 1 s. On loss it halves
+the automatic window and pacing rate once per interval. An unlimited session
+uses a finite reference rate of 128 times the buffer size per second, capped
+at 1 GiB/s, before the first reduction. Each clean interval with new ACKs
+restores about one sixteenth of the initial settings. Idle sessions do not
+recover until data is acknowledged. A healthy large socket returns to unlimited
+pacing. A shared listener's receive drop count cannot identify a single sender
+and is excluded from this calculation.
 
-Use `--ratelimit <value>` to set the maximum outgoing speed (in bytes per second) for a single KCP connection.
+Smaller bursts can cost throughput, especially on high-delay links. Pacing
+cannot guarantee lossless UDP delivery. The receive window, KCP wire format,
+peer configuration and tcpraw behavior are unchanged.
 
 The limiter charges the actual bytes of each outgoing datagram, including
 FEC parity and duplicate packets. Large groups are sent in order in batches
@@ -401,15 +428,15 @@ with available credit can still be flushed on close. A client that owns its
 socket allows up to 100 ms for this final flush before closing the socket.
 Closing one accepted session leaves the listener and other sessions active.
 
-The supported range is `0` (unlimited) through `4294967295` bytes/second. Out-of-range positive values are rejected instead of silently wrapping. When `--pprof` is enabled, profiling is available only at `127.0.0.1:6060`; use a secure tunnel if remote diagnostics are required.
-- Example: `--ratelimit 1048576` limits the speed to 1MB/s.
-- Default: `0` (unlimited).
+Explicit rates range from `0` to `4294967295` bytes/s. For example,
+`--ratelimit 1048576` specifies 1 MiB/s. Out-of-range positive values are
+rejected. With `--pprof`, profiling is available only at `127.0.0.1:6060`.
 
-**Benefits:**
-
-1. **Prevents Kernel Drops**: Reduces the risk of `ENOBUFS` errors and kernel-level packet drops.
-2. **Smoother Traffic**: Creates a more consistent flow of packets, which is friendlier to intermediate routers and reduces jitter.
-3. **Bandwidth Control**: Useful for limiting upload speed on asymmetric networks (e.g., ADSL/Cable).
+To build and exercise both endpoints on loopback, run
+`go test -mod=vendor -count=1 -tags=integration ./tests`. The CI jobs run the
+native binaries on Linux, both Intel and Apple Silicon macOS, and an amd64
+FreeBSD VM. The BSD tests also compare the buffer budget against the kernel's
+socket options.
 
 ### Forward Error Correction
 

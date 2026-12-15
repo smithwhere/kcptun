@@ -62,7 +62,8 @@ func TestSocketBufferUDPReadback(t *testing.T) {
 		for _, request := range []int{DefaultClientSockBuf, 4 << 20, 64 << 10} {
 			buf.Reset()
 			target := &recordingBufferTarget{socketBufferTarget: socket}
-			if err := ConfigureSocketBuffers(target, request); err != nil {
+			budget, err := ConfigureSocketBuffersWithBudget(target, request)
+			if err != nil {
 				t.Fatal(err)
 			}
 			match := readback.FindStringSubmatch(buf.String())
@@ -70,15 +71,20 @@ func TestSocketBufferUDPReadback(t *testing.T) {
 				t.Errorf("%T unexpected buffer log: %s", socket, buf)
 				continue
 			}
+			minBuf := math.MaxInt
 			for i, name := range []string{"rmem_max", "wmem_max"} {
 				want, known := expected(name, request)
 				if got := []int{target.read, target.write}[i]; got != want {
 					t.Errorf("%T %s request=%d: setter got %d, want %d", socket, name, request, got, want)
 				}
 				raw, err := strconv.Atoi(match[i+2])
+				minBuf = min(minBuf, raw/2)
 				if err != nil || (known && raw/2 < want) {
 					t.Errorf("%T %s: kernel returned %s for %d", socket, name, match[i+2], want)
 				}
+			}
+			if budget != minBuf {
+				t.Errorf("effective budget=%d want %d", budget, minBuf)
 			}
 			t.Logf("%T %s", socket, strings.TrimSpace(buf.String()))
 		}

@@ -233,6 +233,7 @@ func (h *segmentHeap) Has(sn uint32) bool {
 
 // KCP defines a single KCP connection
 type KCP struct {
+	retransmits                            uint64 // local to this conversation, including fast and early retries
 	conv, mtu, mss, state                  uint32
 	snd_una, snd_nxt, rcv_nxt              uint32
 	ssthresh                               uint32
@@ -967,6 +968,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		sum += earlyRetransSegs
 	}
 	if sum > 0 {
+		kcp.retransmits += sum
 		atomic.AddUint64(&DefaultSnmp.RetransSegs, sum)
 	}
 

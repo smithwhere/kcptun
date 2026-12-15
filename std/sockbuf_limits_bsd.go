@@ -26,3 +26,5 @@ func udpBufferSizes(requested int) (int, int) {
 	}
 	return requested, requested
 }
+
+type socketFD = int
