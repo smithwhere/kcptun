@@ -9,9 +9,27 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
+
+// Record the actual setter arguments. Linux also clamps oversized requests
+// silently, so a successful readback alone cannot prove that we adapted.
+type recordingBufferTarget struct {
+	socketBufferTarget
+	read, write int
+}
+
+func (t *recordingBufferTarget) SetReadBuffer(n int) error {
+	t.read = n
+	return t.socketBufferTarget.SetReadBuffer(n)
+}
+
+func (t *recordingBufferTarget) SetWriteBuffer(n int) error {
+	t.write = n
+	return t.socketBufferTarget.SetWriteBuffer(n)
+}
 
 func TestSocketBufferUDPReadback(t *testing.T) {
 	lis, err := kcp.ListenWithOptions("127.0.0.1:0", nil, 0, 0)
@@ -25,46 +43,93 @@ func TestSocketBufferUDPReadback(t *testing.T) {
 	}
 	defer session.Close()
 
+	// Use the actual network namespace. CI must not raise sysctls to make
+	// a fixed-sized request pass.
+	expected := func(name string, requested int) (size int, known bool) {
+		data, err := os.ReadFile("/proc/sys/net/core/" + name)
+		if err != nil {
+			return requested, false
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
+		if err != nil || n == 0 {
+			return requested, false
+		}
+		return int(min(uint64(requested), n)), true
+	}
 	buf := captureSocketBufferLog(t)
-	readback := regexp.MustCompile(`requested=8388608 SO_RCVBUF=([1-9][0-9]*) SO_SNDBUF=([1-9][0-9]*)`)
+	readback := regexp.MustCompile(`requested=([0-9]+) SO_RCVBUF=([1-9][0-9]*) SO_SNDBUF=([1-9][0-9]*)`)
 	for _, socket := range []socketBufferTarget{lis, session} {
-		buf.Reset()
-		if err := ConfigureSocketBuffers(socket, DefaultClientSockBuf); err != nil {
-			t.Fatal(err)
-		}
-		match := readback.FindStringSubmatch(buf.String())
-		if match == nil {
-			t.Fatalf("%T missing kernel buffer sizes: %s", socket, buf)
-		}
-		if os.Getenv("KCPTUN_REQUIRE_DEFAULT_SOCKBUF") == "1" {
-			for _, value := range match[1:] {
-				raw, err := strconv.Atoi(value)
-				if err != nil || raw/2 < DefaultClientSockBuf {
-					t.Fatalf("%T did not receive the requested buffers: %s", socket, buf)
+		for _, request := range []int{DefaultClientSockBuf, 4 << 20, 64 << 10} {
+			buf.Reset()
+			target := &recordingBufferTarget{socketBufferTarget: socket}
+			if err := ConfigureSocketBuffers(target, request); err != nil {
+				t.Fatal(err)
+			}
+			match := readback.FindStringSubmatch(buf.String())
+			if match == nil || match[1] != strconv.Itoa(request) || strings.Contains(buf.String(), "warning:") {
+				t.Errorf("%T unexpected buffer log: %s", socket, buf)
+				continue
+			}
+			for i, name := range []string{"rmem_max", "wmem_max"} {
+				want, known := expected(name, request)
+				if got := []int{target.read, target.write}[i]; got != want {
+					t.Errorf("%T %s request=%d: setter got %d, want %d", socket, name, request, got, want)
+				}
+				raw, err := strconv.Atoi(match[i+2])
+				if err != nil || (known && raw/2 < want) {
+					t.Errorf("%T %s: kernel returned %s for %d", socket, name, match[i+2], want)
 				}
 			}
-			t.Logf("%T %s", socket, match[0])
+			t.Logf("%T %s", socket, strings.TrimSpace(buf.String()))
 		}
 	}
 }
 
-func TestSocketBufferCaps(t *testing.T) {
+func TestLinuxBufferSizes(t *testing.T) {
+	for _, tt := range []struct {
+		name, readMax, writeMax string
+		request, read, write    int
+	}{
+		{"asymmetric", " 4194304\n", "1048576\n", 8 << 20, 4 << 20, 1 << 20},
+		{"small user limit", "4194304", "1048576", 65536, 65536, 65536},
+		{"send only", "16777216", "212992", 8 << 20, 8 << 20, 212992},
+		{"receive only", "524288", "67108864", 4 << 20, 524288, 4 << 20},
+		{"missing receive", "", "204800", 8 << 20, 8 << 20, 204800},
+		{"invalid send", "262144", "oops", 8 << 20, 262144, 8 << 20},
+		{"invalid values", "0", "-42", 8192, 8192, 8192},
+		{"overflow", "4294967296", "4294967295", math.MaxInt32, math.MaxInt32 / 2, math.MaxInt32 / 2},
+		{"no procfs", "", "", 4 << 20, 4 << 20, 4 << 20},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			core := fstest.MapFS{}
+			for name, v := range map[string]string{"rmem_max": tt.readMax, "wmem_max": tt.writeMax} {
+				if v != "" {
+					core[name] = &fstest.MapFile{Data: []byte(v)}
+				}
+			}
+			if r, w := linuxBufferSizes(core, tt.request); r != tt.read || w != tt.write {
+				t.Errorf("got (%d,%d), want (%d,%d)", r, w, tt.read, tt.write)
+			}
+		})
+	}
+}
+
+func TestSocketBufferEffectiveSizes(t *testing.T) {
 	buf := captureSocketBufferLog(t)
 	for _, tt := range []struct {
 		requested, receive, send int
-		readCap, writeCap        bool
+		want                     string
 	}{
-		{8192, 16384, 16384, false, false},
-		{1, 2304, 4608, false, false}, // kernel minimums
-		{8192, 8192, 16384, true, false},
-		{8192, 16384, 8192, false, true},
-		{math.MaxInt32, math.MaxInt32 - 1, math.MaxInt32 - 1, true, true},
+		{8192, 16384, 16384, "effective_rcv=8192 effective_snd=8192"},
+		{1, 2304, 4608, "effective_rcv=1152 effective_snd=2304"},
+		{8192, 8192, 16384, "effective_rcv=4096 effective_snd=8192"},
+		{8192, 16384, 8192, "effective_rcv=8192 effective_snd=4096"},
+		{math.MaxInt32, math.MaxInt32 - 1, math.MaxInt32 - 1, "effective_rcv=1073741823 effective_snd=1073741823"},
 	} {
 		buf.Reset()
 		logSocketBuffers(&net.UDPAddr{}, tt.requested, tt.receive, tt.send)
-		if strings.Contains(buf.String(), "net.core.rmem_max") != tt.readCap ||
-			strings.Contains(buf.String(), "net.core.wmem_max") != tt.writeCap {
-			t.Errorf("unexpected cap warning for %+v: %s", tt, buf)
+		if !strings.Contains(buf.String(), tt.want) || strings.Contains(buf.String(), "warning:") {
+			t.Errorf("unexpected readback for %+v: %s", tt, buf)
 		}
 	}
 }

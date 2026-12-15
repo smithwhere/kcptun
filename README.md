@@ -84,7 +84,7 @@ Increase the number of open files on your server, as:
 
 `ulimit -n 65535`, or write it in `~/.bashrc`.
 
-Suggested [sysctl.conf](dist/linux/sysctl_linux) parameters for Linux to improve UDP packet handling:
+Optional [sysctl.conf](dist/linux/sysctl_linux) tuning for high-throughput Linux hosts:
 
 ```
 net.core.rmem_max=26214400 // BDP - Bandwidth Delay Product
@@ -95,22 +95,26 @@ net.core.netdev_max_backlog=2048 // Proportional to -rcvwnd
 ```
 See the [FreeBSD sysctl settings](dist/freebsd/sysctl_freebsd).
 
-`-sockbuf` requests a buffer in bytes for **each direction of each socket**. The
-client defaults to 8 MiB (8388608) and the server to 4 MiB (4194304). A positive
-value up to 2147483647 in the CLI or JSON overrides the default. Larger buffers
-can absorb short bursts while the CPU processes earlier packets. On devices with
-limited RAM, account for the number of concurrent sockets (`-conn` and port ranges).
+`-sockbuf` sets the target in bytes for **each direction of each UDP socket**.
+The client defaults to 8 MiB (8388608) and the server to 4 MiB (4194304).
+The CLI flag and the JSON field `sockbuf` accept values from 1 to 2147483647.
+A smaller target can save memory when using many sockets (`-conn` or port ranges).
 
-On Linux the log reports the requested size and the kernel's `SO_RCVBUF` and
-`SO_SNDBUF` values. Linux doubles the accepted sizes for bookkeeping, so an
-8 MiB request normally reads back as 16777216 bytes. A warning identifies which
-direction was capped and the corresponding `net.core.rmem_max` or
-`net.core.wmem_max` setting. The tunnel can still run at a capped size.
-kcptun does not change system limits. If the OS reports insufficient buffer space
-(`ENOBUFS`), requests above 4 MiB are retried at 4 MiB. If that size or a smaller
-request is also refused for lack of space, kcptun keeps the existing buffer and
-logs a warning. Other UDP buffer setup errors close the affected connection or
-abort listener startup.
+kcptun checks the limits when opening each socket and leaves system settings
+unchanged. On Linux it takes the smaller of the target and `net.core.rmem_max`
+for receive, and the smaller of the target and `net.core.wmem_max` for send.
+If a limit is unreadable, the kernel still enforces it. The log shows the
+target, the raw `SO_RCVBUF` and `SO_SNDBUF` values, and the effective sizes
+(`effective_rcv` and `effective_snd`) after accounting for Linux's doubling.
+For example, with an 8 MiB target and limits of 4 MiB and 1 MiB, kcptun
+requests 4 MiB for receive and 1 MiB for send without a warning.
+
+macOS and FreeBSD use the shared `kern.ipc.maxsockbuf` ceiling when available.
+If the OS reports insufficient space (`ENOBUFS`), kcptun halves the affected
+UDP request down to 64 KiB. Smaller targets are tried as supplied. If all
+attempts fail for lack of space, kcptun keeps the existing buffer and logs a
+warning. Other setup errors close the affected connection or abort listener
+startup.
 
 Set the same private key on both endpoints before using these examples.
 Generate it once (for example with `openssl rand -hex 32`) and transfer it
@@ -267,7 +271,7 @@ GLOBAL OPTIONS:
    --parityshard value, --ps value  set reed-solomon erasure coding - parityshard (default: 3)
    --dscp value                     set DSCP(6bit) (default: 0)
    --nocomp                         disable compression
-   --sockbuf value                  per-socket buffer in bytes (default: 8388608)
+   --sockbuf value                  UDP buffer target in bytes per direction, adjusted to kernel limits (default: 8388608)
    --smuxver value                  specify smux version, available 1,2 (default: 1)
    --smuxbuf value                  the overall de-mux buffer in bytes (default: 4194304)
    --framesize value                smux max frame size (default: 8192)
@@ -313,7 +317,7 @@ GLOBAL OPTIONS:
    --parityshard value, --ps value  set reed-solomon erasure coding - parityshard (default: 3)
    --dscp value                     set DSCP(6bit) (default: 0)
    --nocomp                         disable compression
-   --sockbuf value                  per-socket buffer in bytes (default: 4194304)
+   --sockbuf value                  UDP buffer target in bytes per direction, adjusted to kernel limits (default: 4194304)
    --smuxver value                  specify smux version, available 1,2 (default: 1)
    --smuxbuf value                  the overall de-mux buffer in bytes (default: 4194304)
    --framesize value                smux max frame size (default: 8192)

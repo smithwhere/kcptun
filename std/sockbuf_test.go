@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -94,7 +95,7 @@ func TestConfigureSocketBuffers(t *testing.T) {
 	}
 }
 
-func TestSocketBufferResourceLimit(t *testing.T) {
+func TestNonUDPSocketBufferResourceLimit(t *testing.T) {
 	limit := syscall.ENOBUFS
 	if runtime.GOOS == "windows" {
 		limit = syscall.Errno(10055)
@@ -123,7 +124,7 @@ func TestSocketBufferResourceLimit(t *testing.T) {
 					t.Fatalf("unexpected attempt %d for %d bytes", calls, n)
 					return nil
 				}
-			}, DefaultClientSockBuf)
+			}, DefaultClientSockBuf, false)
 			if calls != 2 || !errors.Is(err, tc.want) {
 				t.Fatalf("%s fallback error %v: got %v after %d attempts", name, tc.secondErr, err, calls)
 			}
@@ -131,5 +132,43 @@ func TestSocketBufferResourceLimit(t *testing.T) {
 				t.Errorf("%s fallback log %q, want %q", name, got, tc.wantLog)
 			}
 		}
+	}
+}
+
+func TestUDPBufferBackoff(t *testing.T) {
+	limit := syscall.ENOBUFS
+	if runtime.GOOS == "windows" {
+		limit = syscall.Errno(10055)
+	}
+	buf := captureSocketBufferLog(t)
+	for _, tc := range []struct {
+		name       string
+		start      int
+		calls      []int
+		last, want error
+		log        string
+	}{
+		{"back off below 4 MiB", 8 << 20, []int{8 << 20, 4 << 20, 2 << 20}, nil, nil, "accepted fallback=2097152"},
+		{"bounded retries", 256 << 10, []int{256 << 10, 128 << 10, 64 << 10}, limit, nil, "retaining existing buffer"},
+		{"small request", 8192, []int{8192}, limit, nil, "retaining existing buffer"},
+		{"fatal during retry", 512 << 10, []int{512 << 10, 256 << 10}, net.ErrClosed, net.ErrClosed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf.Reset()
+			var calls []int
+			err := setSocketBuffer("SetReadBuffer", func(n int) error {
+				calls = append(calls, n)
+				if len(calls) >= len(tc.calls) {
+					return tc.last
+				}
+				return &net.OpError{Op: "setsockopt", Err: limit}
+			}, tc.start, true)
+			if !slices.Equal(calls, tc.calls) || !errors.Is(err, tc.want) || !strings.Contains(buf.String(), tc.log) {
+				t.Fatalf("calls=%v err=%v log=%q", calls, err, buf)
+			}
+			if strings.Contains(buf.String(), "warning:") != (tc.last == limit) {
+				t.Errorf("unexpected diagnostic %q", buf)
+			}
+		})
 	}
 }

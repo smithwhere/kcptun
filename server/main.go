@@ -172,7 +172,7 @@ func main() {
 		cli.IntFlag{
 			Name:  "sockbuf",
 			Value: 4194304, // default socket buffer size in bytes
-			Usage: "per-socket buffer in bytes",
+			Usage: "UDP buffer target in bytes per direction, adjusted to kernel limits",
 		},
 		smuxVersionFlag(),
 		cli.IntFlag{

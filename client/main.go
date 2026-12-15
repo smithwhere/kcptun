@@ -187,7 +187,7 @@ func main() {
 		cli.IntFlag{
 			Name:  "sockbuf",
 			Value: std.DefaultClientSockBuf,
-			Usage: "per-socket buffer in bytes",
+			Usage: "UDP buffer target in bytes per direction, adjusted to kernel limits",
 		},
 		smuxVersionFlag(),
 		cli.IntFlag{
