@@ -675,10 +675,20 @@ func (s *Session) writeFrameStatus(f Frame, deadline <-chan time.Time, class CLA
 	// get result channel from pool
 	resultCh := resultChanPool.Get().(chan writeResult)
 
-	// A timeout can return while the sender is still using the frame.
-	// Never retain a caller-owned buffer beyond the call.
+	// The sender may still be using the frame when a deadline expires.
+	// Keep an owned copy and recycle it only with the result channel:
+	// before enqueue, or after the sender has finished with the frame.
+	var payload *[]byte
 	if len(f.data) > 0 {
-		f.data = append([]byte(nil), f.data...)
+		payload = defaultAllocator.Get(len(f.data))
+		copy(*payload, f.data)
+		f.data = *payload
+	}
+	recycle := func() {
+		if payload != nil {
+			defaultAllocator.Put(payload)
+		}
+		resultChanPool.Put(resultCh)
 	}
 	req := writeRequest{
 		class:  class,
@@ -690,19 +700,19 @@ func (s *Session) writeFrameStatus(f Frame, deadline <-chan time.Time, class CLA
 	select {
 	case s.shaper <- req:
 	case <-s.die:
-		resultChanPool.Put(resultCh)
+		recycle()
 		return 0, io.ErrClosedPipe, false
 	case <-s.chSocketWriteError:
-		resultChanPool.Put(resultCh)
+		recycle()
 		return 0, s.socketWriteError.Load().(error), false
 	case <-deadline:
-		resultChanPool.Put(resultCh)
+		recycle()
 		return 0, ErrTimeout, false
 	}
 
 	select {
 	case result := <-resultCh:
-		resultChanPool.Put(resultCh)
+		recycle()
 		return result.n, result.err, true
 	case <-s.die:
 		// Cannot recycle channel here - sendLoop may still write to it
