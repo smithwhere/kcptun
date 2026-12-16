@@ -66,6 +66,7 @@ type FlushType int8
 const (
 	IKCP_FLUSH_ACKONLY FlushType = 1 << iota
 	IKCP_FLUSH_FULL
+	flushEvent // input or write, may reuse the last resend scan
 )
 
 type KCPLogType int32
@@ -258,8 +259,15 @@ type KCP struct {
 	snd_buf   *RingBuffer[segment]
 	rcv_buf   *segmentHeap
 
-	acklist  []ackItem
-	ackBatch int // optional lower ACK flush threshold, zero keeps the MTU default
+	// Until scanAfter, only newly queued data needs examination on a
+	// clean connection. Timers and close always scan the entire window.
+	scanAfter uint32
+	scanValid bool
+	timeouts  timeoutBudget
+
+	fecAckLimit int // maximum receive gap eligible for delayed ACKs, zero disables
+	acklist     []ackItem
+	ackBatch    int // optional lower ACK flush threshold, zero keeps the MTU default
 
 	buffer []byte
 	output output_callback
@@ -490,25 +498,20 @@ func (kcp *KCP) shrink_buf() {
 	}
 }
 
-func (kcp *KCP) parse_ack(sn uint32) {
-	if _itimediff(sn, kcp.snd_una) < 0 || _itimediff(sn, kcp.snd_nxt) >= 0 {
-		return
+// Selective ACKs leave their slots in the ring until UNA advances. Only
+// newly acknowledged segments are evidence of a gap before them.
+func (kcp *KCP) parse_ack(sn uint32) bool {
+	offset := sn - kcp.snd_una
+	if uint64(offset) >= uint64(kcp.snd_buf.Len()) {
+		return false
 	}
-
-	for seg := range kcp.snd_buf.ForEach {
-		if sn == seg.sn {
-			// mark and free space, but leave the segment here,
-			// and wait until `una` to delete this, then we don't
-			// have to shift the segments behind forward,
-			// which is an expensive operation for large window
-			seg.acked = 1
-			kcp.recycleSegment(seg)
-			break
-		}
-		if _itimediff(sn, seg.sn) < 0 {
-			break
-		}
+	seg := kcp.snd_buf.at(int(offset))
+	if seg.acked != 0 || seg.xmit == 0 {
+		return false
 	}
+	seg.acked = 1
+	kcp.recycleSegment(seg)
+	return true
 }
 
 func (kcp *KCP) parse_fastack(sn, ts uint32) int {
@@ -518,14 +521,14 @@ func (kcp *KCP) parse_fastack(sn, ts uint32) int {
 	}
 
 	for seg := range kcp.snd_buf.ForEach {
-		if _itimediff(sn, seg.sn) < 0 {
+		if sn == seg.sn {
 			break
-		} else if sn != seg.sn && _itimediff(seg.ts, ts) <= 0 {
-			if seg.fastack != 0xFFFFFFFF {
-				seg.fastack++
-				if seg.fastack >= uint32(kcp.fastresend) {
-					shouldFastAck = 1
-				}
+		}
+		if seg.acked == 0 && seg.fastack != 0xFFFFFFFF && _itimediff(seg.ts, ts) <= 0 {
+			seg.fastack++
+			kcp.scanValid = false
+			if seg.fastack >= uint32(kcp.fastresend) {
+				shouldFastAck = 1
 			}
 		}
 	}
@@ -651,8 +654,9 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 
 		if cmd == IKCP_CMD_ACK {
 			kcp.debugLog(IKCP_LOG_IN_ACK, "conv", conv, "sn", sn, "una", una, "ts", ts, "rto", kcp.rx_rto)
-			kcp.parse_ack(sn)
-			flushSegments |= kcp.parse_fastack(sn, ts)
+			if kcp.parse_ack(sn) {
+				flushSegments |= kcp.parse_fastack(sn, ts)
+			}
 			updateRTT |= 1
 			latest = ts
 		} else if cmd == IKCP_CMD_PUSH {
@@ -732,14 +736,17 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 
 	// Determine if we need to flush data segments or acks
 	if flushSegments != 0 {
-		// If window has slided or, a fastack should be triggered,
-		// Flush immediately. In previous implementations, we only
-		// send out fastacks when interval timeouts, so the resending packets
-		// have to wait until then. Now, we try to flush as soon as we can.
-		kcp.flush(IKCP_FLUSH_FULL)
+		// Advance queued data and act on fast ACKs without waiting for a tick.
+		kcp.flush(flushEvent)
 	} else if n := len(kcp.acklist); n > 0 {
 		// Keep the peer moving when its window can fill before the next KCP tick.
-		if ackNoDelay || n >= int(kcp.mtu/IKCP_OVERHEAD) || kcp.ackBatch > 0 && n >= kcp.ackBatch {
+		repaired := pktType == IKCP_PACKET_FEC && kcp.fecAckLimit > 0 && kcp.rcv_buf.Len() == 0
+		// Beyond the short-path threshold used by adaptive send, avoid
+		// waiting for a full MTU of ACKs. Small sockets already have
+		// their own ACK clock.
+		longPath := kcp.fecAckLimit > 0 && kcp.ackBatch == 0 && kcp.rx_srtt > 8 && n >= 8
+		if ackNoDelay || repaired || longPath || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
+			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
 		}
 	}
@@ -788,10 +795,13 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		atomic.StoreUint64(&DefaultSnmp.RingBufferSndBuffer, uint64(kcp.snd_buf.Len()))
 	}()
 
-	/*
-	 * flush acknowledges
-	 */
-	if flushType == IKCP_FLUSH_ACKONLY || flushType == IKCP_FLUSH_FULL {
+	// A single missing segment can often be repaired by the next parity
+	// packet. Keep its ACKs for the cumulative filter. Do not wait for
+	// burst losses. Data, UNA, probes and timer flushes still go out.
+	gap := kcp.rcv_buf.Len()
+	hold := flushType != IKCP_FLUSH_FULL && gap > 0 && gap < kcp.fecAckLimit &&
+		kcp.rcv_buf.segments[0].sn == kcp.rcv_nxt+1 && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+	if !hold {
 		for i, ack := range kcp.acklist {
 			makeSpace(IKCP_OVERHEAD)
 			// filter jitters caused by bufferbloat
@@ -887,8 +897,20 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	var change, lostSegs, fastRetransSegs, earlyRetransSegs uint64
 	nextUpdate = kcp.interval
 
-	if flushType == IKCP_FLUSH_FULL {
-		for segment := range kcp.snd_buf.ForEach {
+	if flushType != IKCP_FLUSH_ACKONLY {
+		// Preserve the earlier deadline when skipping the in-flight prefix.
+		// Cumulative ACKs can only remove entries from that prefix.
+		start := 0
+		if flushType == flushEvent && kcp.scanValid {
+			if remaining := _itimediff(kcp.scanAfter, current); remaining > 0 {
+				start = kcp.snd_buf.Len() - newSegsCount
+				nextUpdate = min(nextUpdate, uint32(remaining))
+			}
+		}
+		since := current
+		kcp.scanValid = true
+		for i, n := start, kcp.snd_buf.Len(); i < n; i++ {
+			segment := kcp.snd_buf.at(i)
 			needsend := false
 			if segment.acked == 1 {
 				continue
@@ -912,6 +934,13 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				change++
 				earlyRetransSegs++
 			} else if _itimediff(current, segment.resendts) >= 0 { // RTO
+				if delay := kcp.timeouts.delay(since, n, kcp.rx_srtt); delay != 0 {
+					// Leave the deadline and all counters untouched. A new
+					// segment or ACK-driven retry later in the ring can still go.
+					kcp.scanValid = false
+					nextUpdate = min(nextUpdate, delay)
+					continue
+				}
 				needsend = true
 				if kcp.nodelay == 0 {
 					segment.rto += kcp.rx_rto
@@ -943,11 +972,20 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				}
 			}
 
-			// get the nearest rto
-			if rto := _itimediff(segment.resendts, current); rto > 0 && uint32(rto) < nextUpdate {
-				nextUpdate = uint32(rto)
+			// A pending early retry needs another look even before its RTO.
+			rto := _itimediff(segment.resendts, current)
+			if rto <= 0 || (segment.fastack != 0 && segment.fastack != 0xFFFFFFFF) {
+				kcp.scanValid = false
+			}
+			if rto > 0 {
+				nextUpdate = min(nextUpdate, uint32(rto))
 			}
 		}
+		// Using the start time errs on the side of an earlier scan.
+		kcp.scanAfter = since + nextUpdate
+	} else if newSegsCount > 0 {
+		// ACK-only flushes can move unsent data into the window.
+		kcp.scanValid = false
 	}
 
 	// counter updates

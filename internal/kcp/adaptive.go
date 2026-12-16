@@ -15,6 +15,46 @@ type sendPacer struct {
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
 
+// timeoutBudget is local to one automatically paced window. A delayed
+// batch of ACKs can make the entire flight appear to expire at once.
+type timeoutBudget struct {
+	enabled bool
+	tick    uint32
+	used    int
+	wait    uint32
+}
+
+// Return zero to send now or the time until a deferred retry in milliseconds.
+func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
+	if !b.enabled {
+		return 0
+	}
+	elapsed := now - b.tick
+	if b.used == 0 || elapsed >= IKCP_RTO_NDL {
+		// Let the first pair through immediately. On longer paths, give
+		// delayed ACKs a fraction of an RTT to retire the rest of the batch.
+		b.tick, b.used = now, 1
+		b.wait = min(12, uint32(max(0, srtt))/4)
+		return 0
+	}
+	if elapsed < b.wait {
+		if b.used >= 2 {
+			return b.wait - elapsed
+		}
+		b.used++
+		return 0
+	}
+	if elapsed != 0 {
+		b.tick, b.used, b.wait = now, 0, 0
+	}
+	// A simultaneous expiry can drain in 16 slots after the initial wait.
+	if b.used >= max(2, (flight+15)/16) {
+		return 1
+	}
+	b.used++
+	return 0
+}
+
 // sendControl belongs to one session and is protected by UDPSession.mu.
 // A listener shares its socket with many peers. Never treat socket-wide
 // overflow counts or process-wide SNMP counters as loss for one peer.
@@ -52,6 +92,7 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 	}
 	s.adaptive = a
 	k.ackBatch = 0
+	k.timeouts = timeoutBudget{enabled: window && pacing}
 	if window {
 		// Leave room for kernel accounting, parity and control traffic.
 		a.maxWindow = k.snd_wnd
