@@ -999,9 +999,10 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
 		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
-		// Preserve burst protection until selective ACKs give us
-		// evidence of the loss pattern on this particular flow.
-		req.preferPair = s.kcp.ackRetries == 0 || a.burstTicks > 0
+		// One isolated retry can be the first segment of a run split
+		// across ACKs. Keep pairs while a run is taking shape. Only a
+		// confirmed burst can carry the preference into later periods.
+		req.preferPair = s.kcp.ackRetries < 2 || a.retryRun >= 2 || a.burstTicks > 0
 	}
 	select {
 	case s.chPostProcessing <- req:
@@ -1121,6 +1122,8 @@ func (s *UDPSession) kcpInput(data []byte) {
 			s.fecDecoder = newFECDecoder(1, 1)
 		}
 
+		k := s.kcp
+		previousUNA := k.snd_una
 		// KCP input for data packets
 		// only data packets are fed into kcp directly
 		// parity packets are only used for recovery
@@ -1151,6 +1154,15 @@ func (s *UDPSession) kcpInput(data []byte) {
 			}
 			// recycle the buffer
 			defaultBufferPool.Put(r)
+		}
+
+		// On a small paced socket a complete window can arrive just
+		// after a timer tick. Probe before waking the writer, under the
+		// same lock and with the same loss and credit checks as update.
+		if a := k.timeouts.pacing; a != nil && a.probeLimit > 0 && k.snd_una != previousUNA &&
+			!a.hadLoss && a.speed == a.baseRate && k.minRTT > 8 && k.snd_una-a.una >= k.snd_wnd &&
+			k.snd_wnd < max(a.maxWindow, a.longWindow) {
+			s.adjustSend(time.Now())
 		}
 
 		// to notify the readers to receive the data if there's any

@@ -442,7 +442,11 @@ packets. Smaller sockets retain their original ceiling.
 When both controls are automatic and the socket budget is at least 64 KiB,
 kcptun also checks whether the initial window fits in one batch of ACKs.
 If it does, it flushes ACKs after half that window so a peer with similar
-buffers need not wait for a timer. Immediate ACKs still take precedence.
+buffers need not wait for a timer. With FEC, delayed ACKs and a smoothed
+RTT above 8 ms, the receiver can flush after eight ACKs if it has at
+least that half-window in flight in the other direction. A full window
+of ACK progress can also advance the paced window estimate before waking
+the writer. Immediate ACKs still take precedence.
 
 With both controls automatic, a buffer of at least 64 KiB and less than
 1 MiB gets a pacing bucket large enough for the smaller of the initial
@@ -480,14 +484,18 @@ On busy paths with a smoothed RTT above 8 ms and both controls automatic,
 the sender can alternate two adjacent FEC groups while preserving KCP
 data order. This requires two groups in flight, a combined group size of
 at most 64 datagrams, a KCP interval of at most 100 ms and delayed ACKs.
-The sender initially prefers pairs. After the first ACK-driven retry,
-it checks whether queued and recently processed datagrams can fill two
-groups within the 3 ms repair grace. A continuous burst can carry one
-group of credit into the next interval. With spaced writes, ordinary
-single groups release parity sooner. Consecutive ACK-driven retries
-covering the parity count (at least two segments) restore the preference
-for pairs for 16 feedback periods. Timeout batches do not trigger this
-switch. A pair in progress always finishes, even if the cadence changes.
+The sender initially prefers pairs. One ACK-driven retry can be the start
+of a burst, so it waits for a second retry before using arrival cadence
+to decide. It then checks whether queued and recently processed datagrams
+can fill two groups within the 3 ms repair grace. A continuous burst can
+carry one group of credit into the next interval. With spaced writes,
+ordinary single groups release parity sooner.
+
+Two consecutive ACK-driven retries restore the preference for pairs
+while the run continues in the current feedback period. A run covering
+the parity count (at least two segments) extends that preference for
+16 feedback periods. Timeout batches do not trigger this switch. A pair
+in progress always finishes, even if the cadence changes.
 
 With 10 data and 3 parity shards per group, a run of five losses inside
 a fully interleaved pair costs each group at most three shards. No extra
@@ -511,7 +519,9 @@ a delayed ACK. With both controls automatic, a smoothed RTT above 8 ms,
 an interval of at most 100 ms and at least two groups of data in flight,
 the first timeout allows up to one extra interval above the smoothed RTT
 plus one interval. The extra allowance is bounded by a quarter RTT and
-10 ms. A larger existing timeout is unchanged.
+10 ms. A large socket retains this allowance during automatic rate
+backoff. The sender uses the larger of the repair and serialization
+allowances and preserves a longer existing timeout.
 
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
@@ -522,6 +532,14 @@ pacing rate once per interval. Local send queue drops always trigger this
 reduction. An unlimited session uses a finite reference rate of 128
 times the buffer size per second,
 capped at 1 GiB/s, before the first reduction.
+
+For a buffer budget of 64 KiB to below 1 MiB, a fully automatic FEC
+session at its initial pacing rate can hold both limits on a single
+ACK-driven retry after at least 16 ACKs and one group of data shards.
+A full window at the usual sparse ratio can still probe. This requires
+peer credit, a minimum RTT above 8 ms and a smoothed RTT no more than
+25% above that minimum. A timeout or local queue drop still cuts both
+limits.
 
 With FEC, both controls automatic and a buffer budget of at least 1 MiB,
 the sender can allow for a repair that races a retransmission timer.

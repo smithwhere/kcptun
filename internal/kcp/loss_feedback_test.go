@@ -269,3 +269,156 @@ func TestAdaptiveUnpacedFECRTO(t *testing.T) {
 		t.Fatal("manual limit retained the grace")
 	}
 }
+
+func TestAdaptiveSmallFECFeedback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		acked   uint32
+		retries uint64
+		want    uint32
+	}{
+		{"few ACKs", 15, 1, 16},
+		{"partial", 16, 1, 32},
+		{"complete", 32, 1, 64},
+		{"second retry", 32, 2, 16},
+		{"timeout", 32, 1, 16},
+		{"congested", 16, 1, 16},
+		{"queue drop", 32, 1, 16},
+		{"no credit", 16, 1, 16},
+		{"short path", 16, 1, 16},
+		{"no FEC", 16, 1, 16},
+		{"manual rate", 16, 1, 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := NewKCP(1, nil)
+			s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0)}
+			s.SetWindowSize(128, 512)
+			k.snd_una = math.MaxUint32 - 10
+			k.rmt_wnd = 512
+			if tc.name == "no FEC" {
+				s.fecEncoder = nil
+			}
+			s.EnableAdaptiveSend(128<<10, 1350, true, true)
+			k.rx_srtt, k.minRTT = 41, 40
+			k.retransmits, k.ackRetries = tc.retries, tc.retries
+			switch tc.name {
+			case "timeout":
+				k.ackRetries = 0
+			case "congested":
+				k.rx_srtt = 51
+			case "queue drop":
+				s.adaptive.queueDrop = true
+			case "no credit":
+				k.rmt_wnd = 0
+			case "short path":
+				k.minRTT, k.rx_srtt = 8, 8
+			case "manual rate":
+				s.SetRateLimit(123456)
+			}
+			k.snd_una += tc.acked
+			s.adjustSend(s.adaptive.next)
+			wantRate := rate.Limit(16 << 20)
+			if tc.want == 16 {
+				wantRate /= 2
+			}
+			if tc.name == "manual rate" {
+				wantRate = 123456
+			}
+			if k.snd_wnd != tc.want || s.rateLimiter.Load().Limit() != wantRate {
+				t.Fatalf("window=%d rate=%v, want %d/%v", k.snd_wnd, s.rateLimiter.Load().Limit(), tc.want, wantRate)
+			}
+		})
+	}
+}
+
+func TestAdaptiveSmallFECProbeOnInput(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		acks, want uint32
+	}{
+		{"full", 32, 64}, {"partial", 31, 32}, {"cooldown", 32, 32}, {"manual", 32, 32}, {"drop", 32, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := NewKCP(1, func([]byte, int) {})
+			s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0), fecDecoder: newFECDecoder(10, 3)}
+			s.SetWindowSize(128, 512)
+			s.SetNoDelay(1, 10, 2, 1)
+			s.EnableAdaptiveSend(128<<10, 1350, true, true)
+			k.rmt_wnd = 512
+			for range 32 {
+				k.Send([]byte{1})
+			}
+			k.flush(IKCP_FLUSH_FULL)
+			s.adaptive.hadLoss = tc.name == "cooldown"
+			s.adaptive.queueDrop = tc.name == "drop"
+			if tc.name == "manual" {
+				s.SetRateLimit(0)
+			}
+			b := make([]byte, fecHeaderSizePlus2+IKCP_OVERHEAD)
+			seg := segment{conv: 1, cmd: IKCP_CMD_ACK, sn: tc.acks - 1, una: tc.acks, wnd: 512, ts: currentMs() - 40}
+			seg.encode(b[fecHeaderSizePlus2:])
+			newFECEncoder(10, 3, 0).encode(b, math.MaxUint32)
+			s.kcpInput(b)
+			if k.snd_una != tc.acks || k.snd_wnd != tc.want {
+				t.Fatalf("una=%d window=%d, want %d/%d", k.snd_una, k.snd_wnd, tc.acks, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdaptiveSmallDuplexACKClock(t *testing.T) {
+	for _, flight := range []int{15, 16} {
+		sent := 0
+		k := NewKCP(1, func([]byte, int) { sent++ })
+		s := &UDPSession{kcp: k, fecDecoder: newFECDecoder(10, 3)}
+		s.SetWindowSize(128, 512)
+		s.EnableAdaptiveSend(128<<10, 1350, true, true)
+		k.rx_srtt = 40
+		for range flight {
+			k.snd_buf.Push(segment{})
+		}
+		for i, p := range fecPackets(t, 10, 3)[:8] {
+			s.kcpInput(p)
+			if sent > 1 || (sent == 1) != (i == 7 && flight == 16) {
+				t.Fatalf("flight=%d packets=%d ACKs=%d", flight, i+1, sent)
+			}
+		}
+	}
+}
+
+func TestFECBurstPartialRun(t *testing.T) {
+	k := NewKCP(1, nil)
+	s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0), chPostProcessing: make(chan sendRequest, 1)}
+	s.SetNoDelay(1, 10, 2, 1)
+	s.EnableAdaptiveSend(4<<20, 1350, true, true)
+	k.rx_srtt, k.rx_rto = 40, 50
+	for range 20 {
+		k.snd_buf.Push(segment{})
+	}
+	a := s.adaptive
+	check := func(want bool) {
+		t.Helper()
+		if err := s.enqueuePostProcessing(sendRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		req := <-s.chPostProcessing
+		if !req.interleave || req.preferPair != want {
+			t.Fatalf("retries=%d run=%d ticks=%d prefer=%v, want %v", k.ackRetries, a.retryRun, a.burstTicks, req.preferPair, want)
+		}
+	}
+	for _, tc := range []struct {
+		sn     uint32
+		prefer bool
+	}{{7, true}, {math.MaxUint32, false}, {0, true}} {
+		k.retransmits++
+		k.ackRetries++
+		a.noteRetry(tc.sn)
+		check(tc.prefer)
+	}
+	// Two adjacent retries are only provisional for 10+3 FEC.
+	s.adjustSend(a.next)
+	check(false)
+	if a.limit() == rate.Inf || k.initialRTO(20) != 60 || k.initialRTO(1) != 50 {
+		t.Fatal("temporary pacing lost the FEC allowance or extended a lone packet")
+	}
+}

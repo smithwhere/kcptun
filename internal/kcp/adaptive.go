@@ -151,15 +151,15 @@ func (k *KCP) initialRTO(flight int) uint32 {
 		return k.rx_rto
 	}
 	rtt := uint32(k.rx_srtt)
+	// Repair and serialization can overlap. A temporary rate cut must
+	// not remove the repair allowance just as the path starts losing data.
+	deadline := k.rx_rto
+	if a.unlimited && a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
+		grace := min(k.interval, rtt/4, 10)
+		deadline = max(deadline, min(IKCP_RTO_MAX, rtt+k.interval+grace))
+	}
 	if a.limit() == rate.Inf {
-		// On a busy FEC flight, parity and the resulting cumulative
-		// ACK can cross a timer boundary even without a local pacer.
-		// Never add slack on top of an already variable RTT.
-		if a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
-			grace := min(k.interval, rtt/4, 10)
-			return max(k.rx_rto, min(IKCP_RTO_MAX, rtt+k.interval+grace))
-		}
-		return k.rx_rto
+		return deadline
 	}
 	speed := uint64(a.speed)
 	ms := (2000*uint64(flight)*a.wireBytes + speed - 1) / speed
@@ -168,7 +168,7 @@ func (k *KCP) initialRTO(flight int) uint32 {
 	slack := uint32(min(ms, uint64(rtt), 50))
 	// The interval may have changed since the last RTT sample.
 	base := min(k.rx_rto, rtt+k.interval)
-	return max(k.rx_rto, min(IKCP_RTO_MAX, base+slack))
+	return max(deadline, min(IKCP_RTO_MAX, base+slack))
 }
 
 // Return zero to send now or the time until a deferred retry in milliseconds.
@@ -408,11 +408,20 @@ func (s *UDPSession) feedback(acked uint32) sendFeedback {
 	timeouts := retries - (k.ackRetries - a.ackRetries)
 	sparse := retries <= uint64(acked)/32
 
-	// Require two codewords of progress, peer credit and little RTT
-	// inflation. Manual controls and small sockets keep their old policy.
-	if e != nil && a.unlimited && k.timeouts.pacing == a && k.rmt_wnd != 0 &&
-		k.minRTT > 8 && k.rx_srtt <= k.minRTT+k.minRTT/4 &&
-		acked >= uint32(2*e.dataShards) &&
+	healthyFEC := e != nil && k.timeouts.pacing == a && k.rmt_wnd != 0 &&
+		k.minRTT > 8 && k.rx_srtt <= k.minRTT+k.minRTT/4
+	// A small paced window can straddle two feedback periods. Allow
+	// one selective retry after half a sample, but only grow on a full
+	// window at the normal sparse ratio. Never mask a timeout here.
+	if healthyFEC && a.probeLimit > 0 && a.speed == a.baseRate && timeouts == 0 &&
+		acked >= uint32(max(16, e.dataShards)) && retries <= max(1, uint64(acked)/32) {
+		if sparse && acked >= k.snd_wnd {
+			return sendProgress
+		}
+		return sendHold
+	}
+	// Large sockets can tolerate some timeouts after two codewords.
+	if healthyFEC && a.unlimited && acked >= uint32(2*e.dataShards) &&
 		retries <= uint64(acked)/8 && timeouts <= uint64(acked)/16 {
 		// Only a full window with sparse retries may probe for growth.
 		if acked >= k.snd_wnd && sparse && timeouts <= uint64(acked)/64 {

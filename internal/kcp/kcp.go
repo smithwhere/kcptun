@@ -756,10 +756,11 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 	} else if n := len(kcp.acklist); n > 0 {
 		// Keep the peer moving when its window can fill before the next KCP tick.
 		repaired := pktType == IKCP_PACKET_FEC && kcp.fecAckLimit > 0 && kcp.rcv_buf.Len() == 0
-		// Beyond the short-path threshold used by adaptive send, avoid
-		// waiting for a full MTU of ACKs. Small sockets already have
-		// their own ACK clock.
-		longPath := kcp.fecAckLimit > 0 && kcp.ackBatch == 0 && kcp.rx_srtt > 8 && n >= 8
+		// Use the long-path ACK clock on a small socket only when
+		// both directions are busy. A one-way flow keeps its normal
+		// half-window batch, as does a short path.
+		longPath := kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && n >= 8 &&
+			(kcp.ackBatch == 0 || kcp.snd_buf.Len() >= kcp.ackBatch)
 		if ackNoDelay || repaired || longPath || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
 			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
