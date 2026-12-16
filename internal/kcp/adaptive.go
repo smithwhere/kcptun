@@ -1,6 +1,7 @@
 package kcp
 
 import (
+	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -11,9 +12,37 @@ import (
 type sendPacer struct {
 	*rate.Limiter
 	minCharge int
+	shared    *rate.Limiter // shared burst cap for a small listener or client pool
 }
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
+
+// PacingGroup limits simultaneous bursts across automatic sessions on
+// one listener or in one multi-connection client. The first eligible session
+// sets the common peak. Each session keeps its own feedback and reservations.
+type PacingGroup struct {
+	once    sync.Once
+	limiter *rate.Limiter
+}
+
+func (g *PacingGroup) peak(speed uint32, burst int) *rate.Limiter {
+	g.once.Do(func() { g.limiter = rate.NewLimiter(rate.Limit(speed), burst) })
+	return g.limiter
+}
+
+// SharePacing joins a client pool after the socket's budget has been read.
+// Keep unlimited, explicit and tiny-socket settings independent.
+func (s *UDPSession) SharePacing(g *PacingGroup) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.adaptive
+	if g == nil || a == nil || a.pacer == nil || a.maxWindow == 0 || a.probeLimit == 0 {
+		return
+	}
+	p := *s.rateLimiter.Load()
+	p.shared = g.peak(a.probeLimit, p.Burst())
+	s.rateLimiter.Store(&p)
+}
 
 // manualPacing estimates serialization time for unacknowledged data.
 // The post-processing worker charges the actual datagrams independently.
@@ -53,11 +82,35 @@ func (k *KCP) pacedRTO() uint32 {
 	if count < 2 || p.rate == 0 {
 		return 0
 	}
+	return p.delay(bytes, k.interval)
+}
+
+func (p manualPacing) delay(bytes uint64, interval uint32) uint32 {
 	if p.parity != 0 {
 		bytes += bytes * uint64(p.parity) / uint64(p.data)
 	}
 	ms := (2000*bytes + uint64(p.rate) - 1) / uint64(p.rate)
-	return uint32(min(uint64(IKCP_RTO_MAX), ms+min(ms, uint64(k.interval))))
+	return uint32(min(uint64(IKCP_RTO_MAX), ms+min(ms, uint64(interval))))
+}
+
+// A cumulative ACK can remove the entire paced flight except its tail.
+// Revisit only an extended deadline. Leave one more paced round trip for
+// that last segment, including the normal retransmission backoff.
+func (k *KCP) trimPacedTail() {
+	p := k.manual
+	if p.rate == 0 || k.snd_buf.Len() != 1 {
+		return
+	}
+	seg := k.snd_buf.at(0)
+	if seg.acked != 0 || seg.xmit == 0 || _itimediff(seg.resendts, seg.ts+seg.rto) <= 0 {
+		return
+	}
+	bytes := uint64(len(seg.data) + IKCP_OVERHEAD + p.overhead)
+	deadline := currentMs() + max(seg.rto, p.delay(bytes, k.interval))
+	if _itimediff(seg.resendts, deadline) > 0 {
+		seg.resendts = deadline
+		k.scanValid = false
+	}
 }
 
 // timeoutBudget is local to one automatically paced window. A delayed
@@ -110,6 +163,7 @@ type sendControl struct {
 	ackRetries      uint64
 	queueDrop       bool
 	maxWindow       uint32        // role limit, zero for a fixed send window
+	longWindow      uint32        // extra headroom on busy, high RTT paths
 	baseWindow      uint32        // socket-sized starting window
 	wireBytes       uint64        // full MTU plus the average cost of parity
 	pacer           *rate.Limiter // nil when the user selected a rate (including zero)
@@ -174,6 +228,18 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 		}
 		a.pacer = rate.NewLimiter(a.limit(), packets*mtuLimit)
 		p := &sendPacer{Limiter: a.pacer}
+		if window && a.unlimited {
+			// Reserve half the effective socket budget for bursts and control.
+			a.longWindow = uint32(min(1024, uint64(budget)/(2*a.wireBytes)))
+		}
+		if window && !a.unlimited && budget >= 128<<10 {
+			// Paced sockets can drain several times per round trip. Allow
+			// one extra client window within the measured flight estimate.
+			a.longWindow = 256
+		}
+		if window && a.probeLimit > 0 && s.l != nil {
+			p.shared = s.l.pacing.peak(a.probeLimit, p.Burst())
+		}
 		if budget < 2*mtuLimit {
 			// Two small datagrams can fill a one-packet receive queue even
 			// if their combined payload fits. Give each its own pacing slot.
@@ -194,11 +260,32 @@ func (a *sendControl) limit() rate.Limit {
 	return rate.Limit(a.speed)
 }
 
+func (a *sendControl) pacedFlight(rtt int32) uint32 {
+	rate := uint64(min(a.speed, a.baseRate))
+	return uint32(rate * uint64(min(rtt, 1000)) / (1000 * a.wireBytes))
+}
+
 // A socket can drain repeatedly before an ACK arrives. With automatic
 // pacing, allow up to one RTT of paced data on a busy path.
 // Prefer the shortest sample from this interval so transient queueing
 // does not increase the window. The token bucket's burst stays unchanged.
-func (a *sendControl) growWindow(current, acked uint32, rtt int32, fast bool) uint32 {
+func (a *sendControl) growWindow(current, acked, peer uint32, rtt int32, fast bool) uint32 {
+	// Beyond the role's normal limit require a full clean window and
+	// peer credit. The KCP sender also applies the live peer window.
+	if a.pacer != nil && a.longWindow > a.maxWindow && a.speed == a.baseRate &&
+		rtt > 8 && current >= a.maxWindow && !a.hadLoss {
+		limit := min(peer, a.longWindow)
+		if !a.unlimited {
+			limit = min(limit, a.pacedFlight(rtt))
+		}
+		if acked >= current && limit > current {
+			return min(2*current, limit)
+		}
+		if limit >= current {
+			return current
+		}
+		return max(a.maxWindow, limit)
+	}
 	target := a.baseWindow
 	if fast && a.unlimited && a.speed == a.baseRate {
 		// Uncapped sockets can probe one larger window on a busy short
@@ -206,8 +293,7 @@ func (a *sendControl) growWindow(current, acked uint32, rtt int32, fast bool) ui
 		target = min(a.maxWindow, 2*target)
 	} else if a.pacer != nil && !a.unlimited && rtt >= 0 {
 		// A short-path rate probe must not also inflate the flight window.
-		flight := uint64(min(a.speed, a.baseRate)) * uint64(min(rtt, 1000)) / (1000 * a.wireBytes)
-		target = min(a.maxWindow, max(target, uint32(flight)))
+		target = min(a.maxWindow, max(target, a.pacedFlight(rtt)))
 	} else if rtt < 0 && current >= target {
 		return current
 	}
@@ -240,7 +326,7 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		uint64(acked) >= 2*uint64(k.snd_wnd) && k.snd_wnd >= a.baseWindow
 	window := k.snd_wnd
 	if !loss && acked > 0 && a.maxWindow > 0 {
-		window = a.growWindow(k.snd_wnd, acked, rtt, fast)
+		window = a.growWindow(k.snd_wnd, acked, k.rmt_wnd, rtt, fast)
 	}
 	busy := acked >= k.snd_wnd
 	probeRate := fast && a.speed < a.probeLimit

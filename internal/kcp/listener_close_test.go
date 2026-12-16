@@ -169,3 +169,14 @@ func TestListenerCloseConcurrentAccept(t *testing.T) {
 		}
 	}
 }
+
+func TestAcceptQueueDrops(t *testing.T) {
+	// An unbuffered backlog is already full. Do not publish any session.
+	l := &Listener{chAccepts: make(chan *UDPSession)}
+	before := DefaultSnmp.Copy()
+	queueConversation(l, pendingPeer(t), 1)
+	after := DefaultSnmp.Copy()
+	if after.AcceptQueueDrops != before.AcceptQueueDrops+1 || after.PostQueueDrops != before.PostQueueDrops {
+		t.Fatal("accept backlog drop misclassified")
+	}
+}

@@ -53,14 +53,17 @@ type Snmp struct {
 	FECRecovered        uint64 // correct packets recovered from FEC
 	FECErrs             uint64 // incorrect packets recovered from FEC
 	FECParityShards     uint64 // FEC segments received
-	FECShardSet         uint64 // number of parity shards that are not yet received
-	FECShardMin         uint64 // the minimum ID of FEC shards
-	RingBufferSndQueue  uint64 // Len of segments in send queue ring buffer
-	RingBufferRcvQueue  uint64 // Len of segments in receive queue ring buffer
-	RingBufferSndBuffer uint64 // Len of segments in send buffer ring buffer
+	FECShardSet         uint64 // retained groups in the last decoder to add a group
+	FECShardMin         uint64 // oldest retained group in the last decoder to add a group
+	RingBufferSndQueue  uint64 // last flush: send queue length
+	RingBufferRcvQueue  uint64 // last flush: receive queue length
+	RingBufferSndBuffer uint64 // last flush: send buffer length
 	OOBPackets          uint64 // number of OOB packets received
 	UDPRecvDrops        uint64 // per-socket receive drops reported by Linux SO_RXQ_OVFL
 	PostQueueDrops      uint64 // packets dropped because chPostProcessing was full
+	AcceptQueueDrops    uint64 // new conversation packets dropped at a full listener backlog
+	ClientSlotDrops     uint64 // local connections rejected by the pending limit for one client slot
+	ClientPendingDrops  uint64 // local connections rejected by the global pending limit
 }
 
 func newSnmp() *Snmp {
@@ -102,6 +105,9 @@ func (s *Snmp) Header() []string {
 		"OOBPackets",
 		"UDPRecvDrops",
 		"PostQueueDrops",
+		"AcceptQueueDrops",
+		"ClientSlotDrops",
+		"ClientPendingDrops",
 	}
 }
 
@@ -141,6 +147,9 @@ func (s *Snmp) ToSlice() []string {
 		strconv.FormatUint(snmp.OOBPackets, 10),
 		strconv.FormatUint(snmp.UDPRecvDrops, 10),
 		strconv.FormatUint(snmp.PostQueueDrops, 10),
+		strconv.FormatUint(snmp.AcceptQueueDrops, 10),
+		strconv.FormatUint(snmp.ClientSlotDrops, 10),
+		strconv.FormatUint(snmp.ClientPendingDrops, 10),
 	}
 }
 
@@ -179,6 +188,9 @@ func (s *Snmp) Copy() *Snmp {
 	d.OOBPackets = atomic.LoadUint64(&s.OOBPackets)
 	d.UDPRecvDrops = atomic.LoadUint64(&s.UDPRecvDrops)
 	d.PostQueueDrops = atomic.LoadUint64(&s.PostQueueDrops)
+	d.AcceptQueueDrops = atomic.LoadUint64(&s.AcceptQueueDrops)
+	d.ClientSlotDrops = atomic.LoadUint64(&s.ClientSlotDrops)
+	d.ClientPendingDrops = atomic.LoadUint64(&s.ClientPendingDrops)
 	return d
 }
 
@@ -216,6 +228,9 @@ func (s *Snmp) Reset() {
 	atomic.StoreUint64(&s.OOBPackets, 0)
 	atomic.StoreUint64(&s.UDPRecvDrops, 0)
 	atomic.StoreUint64(&s.PostQueueDrops, 0)
+	atomic.StoreUint64(&s.AcceptQueueDrops, 0)
+	atomic.StoreUint64(&s.ClientSlotDrops, 0)
+	atomic.StoreUint64(&s.ClientPendingDrops, 0)
 }
 
 // DefaultSnmp is the global KCP connection statistics collector

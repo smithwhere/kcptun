@@ -416,6 +416,7 @@ func (s *UDPSession) Close() error {
 			s.kcp.incr = s.kcp.mss
 		}
 		s.kcp.timeouts = timeoutBudget{} // no subsequent update after close
+		s.kcp.repairPending = false
 		s.kcp.flush(IKCP_FLUSH_FULL)
 		close(s.die)
 		close(s.chPostProcessing)
@@ -489,6 +490,9 @@ func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
 	if s.adaptive != nil && sndwnd > 0 {
 		s.adaptive.maxWindow = 0
+		if p := s.rateLimiter.Load(); p != nil && p.shared != nil {
+			s.rateLimiter.Store(&sendPacer{Limiter: p.Limiter, minCharge: p.minCharge})
+		}
 		s.kcp.ackBatch = 0
 		s.kcp.timeouts = timeoutBudget{}
 		s.kcp.fecAckLimit = 0
@@ -778,6 +782,9 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 			if packets := limiter.Burst() / mtuLimit; packets > 0 {
 				count = min(count, packets)
 			}
+			if limiter.shared != nil {
+				count = min(count, limiter.shared.Burst()/mtuLimit)
+			}
 		}
 		batch := queue[:count]
 		bytesToSend := 0
@@ -785,6 +792,9 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 			bytesToSend += len(batch[i].Buffers[0])
 		}
 		if paced && !s.waitForPacing(limiter.Limiter, limiter.cost(bytesToSend)) {
+			return
+		}
+		if paced && limiter.shared != nil && !s.waitForPacing(limiter.shared, limiter.cost(bytesToSend)) {
 			return
 		}
 		s.tx(batch)
@@ -1168,6 +1178,7 @@ type (
 		conn         net.PacketConn // the underlying packet connection
 		ownConn      bool           // true if we created conn internally, false if provided by caller
 
+		pacing      PacingGroup
 		sessions    map[string]*UDPSession // pending and accepted sessions
 		sessionLock sync.RWMutex           // also guards publication against Close
 		controlLock sync.Mutex             // never hold sessionLock across caller code
@@ -1294,6 +1305,7 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 	// Now we have a valid conversation id here without a session object, create a new session.
 	// do not let the new sessions overwhelm accept queue
 	if len(l.chAccepts) >= cap(l.chAccepts) {
+		atomic.AddUint64(&DefaultSnmp.AcceptQueueDrops, 1)
 		return
 	}
 

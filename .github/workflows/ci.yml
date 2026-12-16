@@ -110,9 +110,20 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             go test -v -mod=vendor ./vendor/golang.org/x/sys/windows ./vendor/github.com/tjfoc/gmsm/sm4 ./vendor/github.com/klauspost/cpuid/v2
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            go test -v -mod=vendor -run 'SockBuf|SocketBuffer|UDPBuffer|Adaptive' ./std ./internal/kcp
+            go test -v -mod=vendor -run 'SockBuf|SocketBuffer|UDPBuffer|Adaptive|WindowUpdateAtWrap|SweepSessions|PacedTail|InterleavedRepair' ./std ./internal/kcp ./internal/smux ./client
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Check Windows UDP endpoints and build for ARM64
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOPROXY: 'off'
+        run: |
+          go test -mod=vendor -count=1 -v -timeout 180s -tags=integration ./tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:GOARCH = 'arm64'
+          go build -mod=vendor ./client ./server
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check configuration rejection on both Windows architectures
         shell: pwsh
         env:

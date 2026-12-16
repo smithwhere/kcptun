@@ -120,7 +120,7 @@ func main() {
 		cli.IntFlag{
 			Name:  "scavengettl",
 			Value: 600,
-			Usage: "set how long an expired connection can live (in seconds)",
+			Usage: "grace period before reaping idle expired sessions (seconds)",
 		},
 		cli.IntFlag{
 			Name:  "mtu",
@@ -369,7 +369,7 @@ func main() {
 		log.Println("tcp:", config.TCP)
 		log.Println("pprof:", config.Pprof)
 
-		// Ensure scavenger TTL does not exceed the auto-expire window.
+		// A long grace period can retain multiple generations of idle sessions.
 		if config.AutoExpire != 0 && config.ScavengeTTL > config.AutoExpire {
 			log.Print("WARNING: scavengettl exceeds autoexpire. Consider lowering scavengettl.")
 		}
@@ -399,6 +399,9 @@ func main() {
 
 		// Accept TCP/UNIX clients and multiplex them across the UDP tunnels.
 		numconn := uint16(config.Conn)
+		if numconn > 1 && !config.TCP {
+			config.pacing = new(kcp.PacingGroup)
+		}
 		muxes := make([]timedSession, numconn)
 		slots := make([]sync.Mutex, numconn)
 		pending := make(chan struct{}, 1024)
@@ -503,6 +506,9 @@ func createConnContext(ctx context.Context, config *Config, block kcp.BlockCrypt
 		log.Println("tcpraw buffers:", err)
 	}
 	config.ConfigureSend(kcpconn, budget)
+	if config.pacing != nil {
+		kcpconn.SharePacing(config.pacing)
+	}
 	log.Println("smux version:", config.SmuxVer, "on connection:", kcpconn.LocalAddr(), "->", kcpconn.RemoteAddr())
 	smuxConfig, err := std.BuildSmuxConfig(
 		config.SmuxVer,
@@ -584,8 +590,7 @@ type timedSession struct {
 	expiryDate time.Time
 }
 
-// scavenger tracks expiring sessions received on ch and closes them after the
-// configured TTL elapses.
+// scavenger reaps retired sessions once their grace period and streams end.
 func scavenger(ch chan timedSession, config *Config) {
 	ticker := time.NewTicker(scavengePeriod * time.Second)
 	defer ticker.Stop()
@@ -611,9 +616,8 @@ func sweepSessions(sessions []timedSession, now time.Time) []timedSession {
 	for _, s := range sessions {
 		if s.session.IsClosed() {
 			log.Println("scavenger: session normally closed:", s.session.LocalAddr())
-		} else if !now.Before(s.expiryDate) {
-			s.session.Close()
-			log.Println("scavenger: session closed due to ttl:", s.session.LocalAddr())
+		} else if !now.Before(s.expiryDate) && s.session.CloseIfIdle() {
+			log.Println("scavenger: retired idle session:", s.session.LocalAddr())
 		} else {
 			live = append(live, s)
 		}

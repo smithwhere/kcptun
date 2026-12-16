@@ -266,8 +266,7 @@ func (s *Session) Accept() (io.ReadWriteCloser, error) {
 	return s.AcceptStream()
 }
 
-// Close is used to close the session and all streams.
-func (s *Session) Close() error {
+func (s *Session) beginClose() bool {
 	var once bool
 	s.dieOnce.Do(func() {
 		atomic.StoreInt32(&s.closed, 1)
@@ -275,7 +274,29 @@ func (s *Session) Close() error {
 		once = true
 	})
 
-	if !once {
+	return once
+}
+
+// CloseIfIdle retires an expired session without interrupting streams.
+// Serialize the empty check and shutdown with both local and remote SYN.
+// Closing the transport may block, so release streamLock first.
+func (s *Session) CloseIfIdle() bool {
+	s.streamLock.Lock()
+	if len(s.streams) != 0 {
+		s.streamLock.Unlock()
+		return false
+	}
+	closeConn := s.beginClose()
+	s.streamLock.Unlock()
+	if closeConn {
+		s.conn.Close()
+	}
+	return true
+}
+
+// Close is used to close the session and all streams.
+func (s *Session) Close() error {
+	if !s.beginClose() {
 		return io.ErrClosedPipe
 	}
 
@@ -435,7 +456,7 @@ func (s *Session) recvLoop() {
 		case cmdSYN: // stream opening
 			var accepted *stream
 			s.streamLock.Lock()
-			if _, ok := s.streams[sid]; !ok {
+			if _, ok := s.streams[sid]; !ok && !s.IsClosed() {
 				stream := newStream(sid, s.config.MaxFrameSize, s)
 				s.streams[sid] = stream
 				accepted = stream

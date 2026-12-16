@@ -33,6 +33,7 @@ func TestUDPEndpoints(t *testing.T) {
 		want         string
 	}{
 		{"adaptive", "{}", nil, "auto_window=true auto_pacing=true"},
+		{"smux-v2-small-window", `{"smuxver":2,"streambuf":8192,"framesize":8192}`, nil, "auto_window=true auto_pacing=true"},
 		{"cli-window", "{}", []string{"--sndwnd", "128"}, "initial_sndwnd=128 initial_bytes_per_sec=16777216 auto_window=false auto_pacing=true"},
 		{"explicit-rate", `{"RateLimit":1048576,"SnDwNd":37}`, []string{"--quiet=false"}, "initial_sndwnd=37 initial_bytes_per_sec=1048576 auto_window=false auto_pacing=false"},
 		{"json-rate", `{"ratelimit":0}`, nil, "initial_bytes_per_sec=0 auto_window=true auto_pacing=false"},
@@ -57,7 +58,11 @@ func TestUDPEndpoints(t *testing.T) {
 			start := func(role string, args ...string) (string, string) {
 				t.Helper()
 				args = append(args, "--key", "local-udp-integration-test-only", "--mtu", "1350", "--sockbuf", "131072", "-c", cfg)
-				cmd := exec.CommandContext(t.Context(), filepath.Join(dir, role), append(args, tc.flags...)...)
+				exe := role
+				if runtime.GOOS == "windows" {
+					exe += ".exe"
+				}
+				cmd := exec.CommandContext(t.Context(), filepath.Join(dir, exe), append(args, tc.flags...)...)
 				log, err := os.CreateTemp(t.TempDir(), role)
 				if err != nil {
 					t.Fatal(err)

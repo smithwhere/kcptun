@@ -146,6 +146,15 @@ which relays the original connection:
 Replace the placeholder key on both sides and review the addresses before starting the services.
 See the [distribution notes](dist/README.md) for service paths and QPP settings.
 
+The templates use automatic UDP sending and disable client session rotation.
+With `autoexpire` enabled, expired sessions stop accepting new local work.
+After another `scavengettl` seconds, the client checks every five seconds and
+closes the session once its last stream closes. A long-lived stream can
+keep a retired session and its buffers alive beyond this grace period.
+
+新版示例省略了固定发送窗口和限速，默认不轮换会话。已有配置不会自动更新。
+启用轮换后，旧会话在宽限期结束且所有流关闭后才会被回收。
+
 ## Prebuilt binaries / 预编译二进制
 
 - Download / 下载: https://github.com/smithwhere/kcptun/releases
@@ -266,7 +275,7 @@ GLOBAL OPTIONS:
    --QPPCount value                 the prime number of pads to use for QPP: The more pads you use, the more secure the encryption. Each pad requires 256 bytes. (default: 61)
    --conn value                     set num of UDP connections to server (default: 1)
    --autoexpire value               set auto expiration time(in seconds) for a single UDP connection, 0 to disable (default: 0)
-   --scavengettl value              set how long an expired connection can live (in seconds) (default: 600)
+   --scavengettl value              grace period before reaping idle expired sessions (seconds) (default: 600)
    --mtu value                      set maximum transmission unit for UDP packets (default: 1350)
    --ratelimit value                outgoing bytes/s per KCP session (omitted: adaptive UDP pacing, explicit 0: unlimited) (default: 0)
    --sndwnd value                   send window in packets (omitted: adaptive UDP window) (default: 128)
@@ -423,10 +432,12 @@ before the first acknowledgment returns. When both controls are automatic
 and pacing is active on a small socket, the send window can grow beyond its
 initial value. The sender estimates one round trip of data from its pacing
 rate and the shortest recent ACK delay (up to 1 s), allowing for FEC parity.
-Growth requires ACK progress covering at least half the current window,
-stays within the role's default window, and leaves the burst size unchanged.
-With a minimum RTT above 8 ms, a full window of clean ACKs can advance
-this estimate on the next KCP update without waiting for the normal sample.
+Ordinary growth requires ACK progress covering at least half the current
+window and leaves the burst size unchanged. With a minimum RTT above 8 ms,
+a full window of clean ACKs can advance this estimate early. At 128 KiB
+to below 1 MiB of socket budget, the automatic client can then grow beyond
+128 packets, bounded by the paced flight estimate, peer credit and 256
+packets. Smaller sockets retain their original ceiling.
 
 When both controls are automatic and the socket budget is at least 64 KiB,
 kcptun also checks whether the initial window fits in one batch of ACKs.
@@ -447,6 +458,20 @@ the flight window. With the same ACK and RTT evidence, an uncapped socket
 using both automatic controls can try up to twice its initial window,
 within the role's default window. Manual rates remain fixed.
 
+With both controls automatic and at least 1 MiB of socket budget, a clean
+path with a minimum RTT above 8 ms can grow past the initial client limit.
+Each probe needs a full window of ACKs. It can at most double the window,
+bounded by the peer's advertised credit, half the socket budget including
+average FEC overhead, and 1,024 packets. Loss still triggers backoff.
+
+For a 64 KiB to below 1 MiB budget, fully automatic sessions on a listener
+share one peak-rate token bucket. A multi-session client also shares one
+such bucket across its pool. The first eligible session supplies the burst
+and peak rate. Each session retains its own loss feedback and pacing.
+On Linux, a busy shared or overflowing listener can read ahead while the
+previous batch is processed in order. This uses the existing receive buffers
+and one additional worker per affected, owned UDP listener.
+
 On busy paths with a smoothed RTT above 8 ms and both controls automatic,
 the sender can alternate two adjacent FEC groups while preserving KCP
 data order. This requires two groups in flight, a combined group size of
@@ -454,8 +479,10 @@ at most 64 datagrams, a KCP interval of at most 100 ms and delayed ACKs.
 With 10 data and 3 parity shards per group, a run of five losses inside
 a fully interleaved pair costs each group at most three shards. No extra
 parity is sent. The receiver can hold selective ACKs for a repairable
-gap until the next timer flush. Incomplete groups and longer bursts may
-still need retransmissions.
+gap until the next timer flush. When an interleaved gap appears just before
+that flush on a longer path, allow up to 3 ms from the first observation
+for parity to arrive. A repaired gap can be acknowledged immediately.
+Incomplete groups and longer bursts may still need retransmissions.
 
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
@@ -495,7 +522,9 @@ the estimated time to send outstanding data and receive acknowledgments
 from a similarly paced peer. This estimate includes framing and average
 parity overhead. It is capped at 60 seconds from the last transmission.
 It can delay timeout recovery for a real loss under a low rate cap.
-A lone unacknowledged segment keeps its normal timer on evaluation.
+If a cumulative ACK leaves just the tail, the sender can shorten an
+extended deadline to one more paced round trip or the segment's current
+RTO, whichever is longer. Duplicate ACKs cannot extend that deadline.
 ACK-driven retries remain available. Setting the rate to zero clears
 any extended deadlines.
 
@@ -689,7 +718,10 @@ type Snmp struct {
     FECErrs          uint64 // incorrect packets recovered from FEC
     FECParityShards  uint64 // FEC segments received
     UDPRecvDrops     uint64 // local UDP socket receive drops reported by Linux
-    PostQueueDrops   uint64 // full local KCP post-processing queue
+    PostQueueDrops     uint64 // full local KCP post-processing queue
+    AcceptQueueDrops   uint64 // full listener backlog
+    ClientSlotDrops    uint64 // full client slot setup queue
+    ClientPendingDrops uint64 // full global client setup queue
 }
 ```
 
@@ -697,14 +729,22 @@ Sending a `SIGUSR1` signal to the KCP Client or KCP Server will dump SNMP inform
 
 Use `-snmplog ./snmp-20060102.csv -snmpperiod 60` for periodic snapshots.
 If an existing CSV has an older header, new records go to the same filename
-with `.v2` appended. Compare successive samples from the same process.
+with `.v2` appended, or `.v3` if the previous sidecar also has an older
+header. Compare successive samples from the same process.
 
 - `UDPRecvDrops` aggregates Linux `SO_RXQ_OVFL` deltas across local UDP sockets.
   A later received packet carries the count. Drops just before a socket closes
   may be missing. Unsupported platforms, kernels and raw TCP provide no samples.
 - `PostQueueDrops` counts packets discarded when the local KCP send
   post-processing queue fills, including best-effort out-of-band packets.
-  KCP can retransmit lost data. Neither counter measures end-to-end network loss.
+  KCP can retransmit lost data.
+- `AcceptQueueDrops` counts first packets rejected by a full UDP listener
+  backlog. `ClientSlotDrops` and `ClientPendingDrops` count local connections
+  rejected during setup by the per-slot and global limits, respectively.
+  These events are separate from packet loss on the path.
+- `FECShardMin` is the oldest retained group ID in the most recently updated
+  decoder, including sequence wrap. `RingBuffer*` shows the last session to
+  flush each gauge. These gauges describe individual sessions.
 
 
 

@@ -17,10 +17,12 @@ buffers of 8 MiB on the client and 4 MiB on the server. Each new UDP socket
 adapts to local kernel limits. On Linux, receive and send limits are applied
 independently. No system settings are changed.
 
-The examples explicitly set `sndwnd` and `ratelimit`, so their existing send
-settings stay fixed. Remove either field to let kcptun automatically adjust
-that setting for UDP. Remove both for automatic window sizing and pacing.
-An explicit `"ratelimit": 0` disables pacing.
+The templates omit `sndwnd` and `ratelimit` for automatic UDP sending.
+The client leaves rotation off (`autoexpire=0`). Existing configurations are
+preserved on upgrade. To opt in, remove the corresponding settings in both
+JSON and command-line flags. Explicit `ratelimit=0` disables pacing.
+For deliberate rotation, `scavengettl` sets the grace period before idle
+cleanup. A session with an open stream can outlive that grace period.
 
 | Installation | Client configuration | Server configuration |
 | --- | --- | --- |

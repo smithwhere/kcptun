@@ -249,33 +249,33 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 	}
 }
 
+// consumedV2 runs under bufferLock. The byte count wraps every 4 GiB,
+// so zero is a valid UPD and cannot double as a "no update" marker.
+func (s *stream) consumedV2(n int) (uint32, bool) {
+	if n == 0 {
+		return 0, false
+	}
+	first := s.numRead == 0
+	s.numRead += uint32(n)
+	s.incr += uint32(n)
+	if first || s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) {
+		s.incr = 0
+		return s.numRead, true
+	}
+	return 0, false
+}
+
 // tryReadV2 is the non-blocking version of Read for version 2 streams.
 func (s *stream) tryReadV2(b []byte) (n int, err error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
 
-	var notifyConsumed uint32
 	var recycled *[]byte
 	s.bufferLock.Lock()
 	n, recycled = s.bufferRing.consumeFront(b)
 
-	// In an ideal environment:
-	// If more than half of the buffer has been consumed, send a read ACK to the peer.
-	// With the ACK round-trip time taken into account, a continuous data stream
-	// will not slow down due to waiting for ACKs, as long as the consumer
-	// continues reading data.
-	//
-	// s.numRead == n indicates that this is the initial read.
-	s.numRead += uint32(n)
-	s.incr += uint32(n)
-
-	// send window update if the increased bytes exceed half of the buffer size
-	// or this is the initial read.
-	if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == uint32(n) {
-		notifyConsumed = s.numRead
-		s.incr = 0 // reset incr counter
-	}
+	notifyConsumed, notify := s.consumedV2(n)
 	s.bufferLock.Unlock()
 
 	if recycled != nil {
@@ -286,11 +286,10 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 		s.sess.returnTokens(n)
 
 		// send window update if necessary
-		if notifyConsumed > 0 {
+		if notify {
 			if err := s.sendWindowUpdate(notifyConsumed); err != nil && !s.sess.IsClosed() {
 				return n, err
 			}
-			return n, nil
 		}
 		return n, nil
 	}
@@ -357,7 +356,6 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 // check comments in WriteTo
 func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 	for {
-		var notifyConsumed uint32
 		var buf []byte
 		var head *[]byte
 
@@ -367,19 +365,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 			buf, head, _ = s.bufferRing.pop()
 		}
 
-		// in v2, we need to track the number of bytes read
-		var bufLen uint32
-		if buf != nil {
-			bufLen = uint32(len(buf))
-		}
-		s.numRead += bufLen
-		s.incr += bufLen
-
-		// send window update if the increased bytes exceed half of the buffer size
-		if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == bufLen {
-			notifyConsumed = s.numRead
-			s.incr = 0
-		}
+		notifyConsumed, notify := s.consumedV2(len(buf))
 		s.bufferLock.Unlock()
 
 		// same as v1, write the buffer to w
@@ -400,7 +386,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 			}
 
 			// send window update
-			if notifyConsumed > 0 {
+			if notify {
 				if err := s.sendWindowUpdate(notifyConsumed); err != nil && !s.sess.IsClosed() {
 					return n, err
 				}

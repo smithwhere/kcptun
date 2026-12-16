@@ -320,7 +320,6 @@ func (dec *fecDecoder) group(id uint32) *fecGroup {
 	var reuse *fecGroup
 	if len(dec.shardSet) == 0 || advance > 0 {
 		dec.newestShardId = id
-		atomic.StoreUint64(&DefaultSnmp.FECShardMin, uint64(id))
 		for old, g := range dec.shardSet {
 			if _itimediff(id*size, old*size) > limit {
 				g.release()
@@ -337,6 +336,15 @@ func (dec *fecDecoder) group(id uint32) *fecGroup {
 		*reuse = fecGroup{packets: reuse.packets}
 	}
 	dec.shardSet[id] = reuse
+	// The retained set is bounded. Compare sequence positions across wrap
+	// and include late groups that arrived behind the newest one.
+	oldest := id
+	for other := range dec.shardSet {
+		if _itimediff(oldest*size, other*size) > 0 {
+			oldest = other
+		}
+	}
+	atomic.StoreUint64(&DefaultSnmp.FECShardMin, uint64(oldest))
 	atomic.StoreUint64(&DefaultSnmp.FECShardSet, uint64(len(dec.shardSet)))
 	return reuse
 }
