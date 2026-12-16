@@ -102,6 +102,14 @@ func TestAdaptiveWindowHeadroom(t *testing.T) {
 		want                 uint32
 	}{
 		{"small startup", 128, 32, 32, 1024, 16, 40, 41, 128},
+		{"paced saturated", 128, 128, 128, 1024, 96, 40, 45, 382},
+		{"paced credit", 128, 128, 128, 300, 96, 40, 41, 300},
+		{"paced partial flight", 128, 128, 128, 1024, 95, 40, 41, 256},
+		{"paced partial progress", 128, 128, 127, 1024, 96, 40, 41, 128},
+		{"paced rising RTT", 128, 128, 128, 1024, 96, 40, 46, 256},
+		{"paced single group", 128, 128, 128, 1024, 96, 40, 41, 256},
+		{"paced retry", 128, 128, 128, 1024, 96, 40, 41, 256},
+		{"paced immediate", 128, 128, 128, 1024, 96, 40, 41, 256},
 		{"partial", 128, 32, 31, 1024, 16, 40, 41, 64},
 		{"client credit", 128, 32, 32, 77, 16, 40, 41, 77},
 		{"small busy", 64, 128, 128, 1024, 64, 40, 41, 191},
@@ -134,9 +142,11 @@ func TestAdaptiveWindowHeadroom(t *testing.T) {
 			switch tc.name {
 			case "long drop":
 				s.adaptive.queueDrop = true
-			case "long sparse retry":
+			case "paced single group":
+				k.fecGap = 1
+			case "long sparse retry", "paced retry":
 				k.ackRetries, k.retransmits = 1, 1
-			case "long immediate":
+			case "long immediate", "paced immediate":
 				s.SetACKNoDelay(true)
 			}
 			p := s.rateLimiter.Load()
@@ -144,6 +154,179 @@ func TestAdaptiveWindowHeadroom(t *testing.T) {
 			s.adjustSend(s.adaptive.next)
 			if k.snd_wnd != tc.want || p.Burst() != burst || p.Limit() > limit {
 				t.Fatalf("window %d want %d, burst %d, rate %v", k.snd_wnd, tc.want, p.Burst(), p.Limit())
+			}
+		})
+	}
+}
+
+func TestOpeningTimeoutFeedback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := NewKCP(1, func([]byte, int) {})
+		s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0)}
+		s.SetWindowSize(128, 512)
+		s.SetNoDelay(1, 10, 2, 1)
+		window, _ := s.EnableAdaptiveSend(4<<20, 1350, true, true)
+		a := s.adaptive
+		k.Send([]byte("open"))
+		k.Send([]byte("tag"))
+		k.flush(flushEvent)
+		for i := range 4 {
+			head := k.snd_buf.at(0)
+			old := head.rto
+			time.Sleep(time.Duration(old) * time.Millisecond)
+			k.flush(IKCP_FLUSH_FULL)
+			s.adjustSend(time.Now())
+			if head.rto <= old || k.retransmits != uint64(2*(i+1)) || k.ackRetries != 0 {
+				t.Fatal("opening losses must still be counted and backed off")
+			}
+			if k.snd_wnd != window || a.speed != a.baseRate || !a.hadLoss {
+				t.Fatal("opening timeouts changed limits or permitted a probe")
+			}
+		}
+		k.update_ack(40)
+		time.Sleep(time.Duration(k.snd_buf.at(0).rto) * time.Millisecond)
+		k.flush(IKCP_FLUSH_FULL)
+		s.adjustSend(time.Now())
+		if k.snd_wnd != window/2 || a.speed != a.baseRate/2 {
+			t.Fatal("did not resume normal backoff after an RTT sample")
+		}
+	})
+}
+
+func TestOpeningTimeoutBounds(t *testing.T) {
+	for _, name := range []string{"four", "five", "reply", "progress", "drop", "blocked", "queued", "selective", "small", "manual", "no FEC"} {
+		t.Run(name, func(t *testing.T) {
+			k := NewKCP(1, nil)
+			s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0)}
+			budget := 1 << 20
+			if name == "small" {
+				budget--
+			}
+			if name == "no FEC" {
+				s.fecEncoder = nil
+			}
+			s.EnableAdaptiveSend(budget, 1350, true, true)
+			k.snd_nxt, k.retransmits = 4, 1
+			switch name {
+			case "five":
+				k.snd_nxt++
+			case "reply":
+				k.rcv_nxt++
+			case "progress":
+				k.snd_una++
+			case "drop":
+				s.adaptive.queueDrop = true
+			case "blocked":
+				k.rmt_wnd = 0
+			case "queued":
+				k.Send([]byte{1})
+			case "selective":
+				k.ackRetries++
+			case "manual":
+				s.SetRateLimit(0)
+			}
+			want := sendBackoff
+			if name == "four" {
+				want = sendHold
+			}
+			if got := s.feedback(k.snd_una); got != want {
+				t.Fatalf("feedback %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestSpacedFECACKClock(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		flight int
+		prompt bool
+	}{
+		{"lower", 20, true}, {"upper", 79, true}, {"short", 19, false}, {"dense", 80, false},
+		{"few gaps", 40, false}, {"burst", 40, false}, {"cut", 40, false}, {"drop", 40, false},
+		{"low RTT", 40, false}, {"manual", 40, false}, {"small", 40, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sent := 0
+			k := NewKCP(1, func([]byte, int) { sent++ })
+			s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0), fecDecoder: newFECDecoder(10, 3)}
+			s.SetNoDelay(1, 10, 2, 1)
+			budget := 4 << 20
+			if tc.name == "small" {
+				budget = 128 << 10
+			}
+			s.EnableAdaptiveSend(budget, 1350, true, true)
+			k.rx_srtt = 40
+			for range tc.flight {
+				k.snd_buf.Push(segment{sn: k.snd_nxt, xmit: 1, resendts: currentMs() + 200})
+				k.snd_nxt++
+			}
+			a := s.adaptive
+			for range 3 {
+				a.noteGap(1)
+			}
+			switch tc.name {
+			case "few gaps":
+				a.singleGaps = 2
+			case "burst":
+				a.noteGap(4)
+			case "cut":
+				a.speed /= 2
+			case "drop":
+				a.queueDrop = true
+			case "low RTT":
+				k.rx_srtt = 8
+			case "manual":
+				s.SetRateLimit(0)
+			}
+			p := fecPackets(t, 10, 3)
+			s.kcpInput(p[0])
+			if sent != 0 {
+				t.Fatal("flushed a single ACK")
+			}
+			s.kcpInput(p[1])
+			if (sent == 1) != tc.prompt || (len(k.acklist) == 0) != tc.prompt {
+				t.Fatalf("sent %d packets with %d pending ACKs", sent, len(k.acklist))
+			}
+		})
+	}
+}
+
+func TestSpacedFECRepair(t *testing.T) {
+	for _, repair := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			sent := 0
+			k := NewKCP(1, func([]byte, int) { sent++ })
+			s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0), fecDecoder: newFECDecoder(10, 3)}
+			s.SetNoDelay(1, 10, 2, 1)
+			s.EnableAdaptiveSend(4<<20, 1350, true, true)
+			k.rx_srtt = 40
+			for range 40 {
+				k.snd_buf.Push(segment{sn: k.snd_nxt, xmit: 1, resendts: currentMs() + 200})
+				k.snd_nxt++
+			}
+			s.adaptive.noteGap(1)
+			s.adaptive.noteGap(1)
+			p := fecPackets(t, 10, 3)
+			s.kcpInput(p[1])
+			time.Sleep(4 * time.Millisecond)
+			s.kcpInput(p[2])
+			if next := k.flush(IKCP_FLUSH_FULL); next != 6 || sent != 0 {
+				t.Fatalf("released a repairable gap too early: next=%d sent=%d", next, sent)
+			}
+			if repair {
+				for _, packet := range p[3:11] {
+					s.kcpInput(packet)
+				}
+				if k.rcv_nxt != 10 {
+					t.Fatal("failed to repair first segment")
+				}
+			} else {
+				time.Sleep(6 * time.Millisecond)
+				k.flush(IKCP_FLUSH_FULL)
+			}
+			if sent != 1 || k.repairPending || len(k.acklist) != 0 {
+				t.Fatalf("repair=%v did not release pending ACKs on time", repair)
 			}
 		})
 	}

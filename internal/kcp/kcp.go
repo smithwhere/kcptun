@@ -780,7 +780,10 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		// half-window batch, as does a short path.
 		longPath := kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && n >= 8 &&
 			(kcp.ackBatch == 0 || kcp.snd_buf.Len() >= kcp.ackBatch)
-		if ackNoDelay || repaired || longPath || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
+		// ACKs also fill outgoing FEC data slots. Release a pair of
+		// in-order ACKs to bring parity forward on a spaced duplex flow.
+		prompt := n >= 2 && kcp.rcv_buf.Len() == 0 && kcp.timeouts.pacing.spacedFEC(kcp)
+		if ackNoDelay || repaired || longPath || prompt || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
 			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
 		}
@@ -848,8 +851,8 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 
 	// Only defer selective ACKs for gaps within the FEC repair budget.
 	// A tick just before parity arrives can otherwise cause a fast retry
-	// for a recoverable loss. Only a burst that needs both interleaved
-	// groups can use the longer allowance, measured from the first gap.
+	// for a recoverable loss. A burst spanning interleaved groups or
+	// an isolated loss on a spaced flow may need the longer allowance.
 	gap := kcp.rcv_buf.Len()
 	var missing uint32
 	if gap > 0 {
@@ -864,7 +867,8 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	if kcp.repairPending && (flushType == IKCP_FLUSH_FULL || dense) {
 		now := currentMs()
 		grace = repairGrace(now, kcp.repairStart)
-		if kcp.interleavedFEC() && missing > kcp.fecGap/2 && missing <= kcp.fecGap {
+		if kcp.interleavedFEC() && missing > kcp.fecGap/2 && missing <= kcp.fecGap ||
+			missing == 1 && !kcp.interleavedFEC() && a.spacedFEC(kcp) {
 			limit := kcp.repairAllowance()
 			grace = max(grace, limit-min(limit, now-kcp.repairStart))
 		}

@@ -451,6 +451,13 @@ peer credit and one paced RTT. At a 1350-byte MTU, 10+3 FEC and 40 ms
 minimum RTT, the paced limits are 191 packets at 64 KiB and 382 at
 128 KiB. The pacing rate and burst stay unchanged.
 
+At 128 KiB to below 1 MiB, a busy client can skip the intermediate
+256-packet step and grow up to threefold. This requires the same clean
+interleaved traffic, at least three quarters of the window still in
+flight, a minimum RTT above two update intervals and a smoothed RTT
+within 12.5% of that minimum. The paced flight estimate and peer credit
+still apply.
+
 When both controls are automatic and the socket budget is at least 64 KiB,
 kcptun also checks whether the initial window fits in one batch of ACKs.
 If it does, it flushes ACKs after half that window so a peer with similar
@@ -559,6 +566,16 @@ a small socket. Smaller flights retain their normal timer boundary.
 Repair releases the cumulative ACK immediately. Incomplete groups and
 longer bursts may still need retransmissions.
 
+With at least 1 MiB of socket budget, two to fewer than eight FEC groups
+in flight and repeated isolated gaps favoring single groups, a duplex
+flow can flush after two in-order ACKs. ACK packets also fill outgoing
+FEC slots, so parity can arrive sooner on a path with spaced writes.
+This uses more packets and may increase bandwidth use. A single missing
+segment in non-interleaved traffic can wait for repair up to the same
+bounded interval as a wide interleaved gap. Both changes require delayed
+ACKs, a smoothed RTT above 8 ms, peer credit, the original automatic rate
+and no local queue drop in the sample.
+
 KCP timestamps data before UDP pacing. With both controls automatic, a
 finite pacing rate and a smoothed RTT above 8 ms, the first timeout for a
 multi-segment flight accounts for serialization in both directions. The
@@ -601,6 +618,16 @@ reduction. An unlimited session uses a finite reference rate of 128
 times the buffer size per second,
 capped at 1 GiB/s, before the first reduction.
 
+During startup a fully automatic FEC session with at least 1 MiB of
+socket budget can hold both limits on opening timeouts. This applies
+only to the first four segments with no more data queued, no in-order
+receive progress, no cumulative ACK progress or RTT sample, and no
+ACK-driven retry.
+The peer window must be open. Each segment still backs off on timeout
+and all retries are counted. This avoids repeatedly halving both limits
+before the bulk transfer starts. Local send queue drops still take
+precedence.
+
 For a buffer budget of 64 KiB to below 1 MiB, a fully automatic FEC
 session at its initial pacing rate can hold both limits on a single
 ACK-driven retry after at least 16 ACKs and one group of data shards.
@@ -639,9 +666,11 @@ slot. With FEC and both controls automatic, short packets also consume
 receive queue space. From 64 KiB to below 128 KiB, each datagram costs
 at least the configured MTU plus one eighth, capped at 1,500 bytes.
 From 128 KiB to below 256 KiB, the minimum is half the MTU. This applies
-to both the session and shared pacers. In these two tiers, after a batch
-costing at least half a bucket, the session keeps at most half a bucket
-of unused credit. This limits catch-up bursts after a late wakeup without
+to both the session and shared pacers. At 64 KiB to below 128 KiB,
+after a batch costing at least half a bucket the session keeps at most
+half a bucket of unused credit. At 128 KiB to below 256 KiB, the batch
+cost plus the remaining credit is capped at one and a half buckets.
+This limits catch-up bursts after a late wakeup without
 discarding other sessions' shared credit. Byte counters still report actual
 traffic. Large groups are sent in order in batches of up to 64 datagrams
 (at most 96,000 bytes). A datagram always stays intact.

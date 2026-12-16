@@ -233,6 +233,13 @@ func TestPacedBurstAfterLateWakeup(t *testing.T) {
 			if int(p.TokensAt(now)) != full {
 				t.Fatal("small write lost credit")
 			}
+			p.trimBurst(now, 3*full/4)
+			wantPartial := map[int]int{64: full / 2, 128: 3 * full / 4, 256: full}[kb]
+			if int(p.TokensAt(now)) != wantPartial || int(p.shared.TokensAt(now)) != full {
+				t.Fatalf("%d KiB: partial batch credit %v, want %d", kb, p.TokensAt(now), wantPartial)
+			}
+			time.Sleep(20 * time.Millisecond)
+			now = time.Now()
 			if !p.AllowN(now, full) {
 				t.Fatal("failed to spend initial credit")
 			}

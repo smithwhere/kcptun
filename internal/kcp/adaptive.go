@@ -11,9 +11,10 @@ import (
 // session to a manual rate must restore exact byte accounting in one step.
 type sendPacer struct {
 	*rate.Limiter
-	minCharge   int
-	packetFloor int          // minimum pacing cost per UDP datagram on small FEC sockets
-	shared      *sharedPacer // shared burst cap for a small listener or client pool
+	minCharge     int
+	packetFloor   int          // minimum pacing cost per UDP datagram on small FEC sockets
+	partialCredit bool         // retain unused space in a partial batch at 128–255 KiB
+	shared        *sharedPacer // shared burst cap for a small listener or client pool
 }
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
@@ -28,9 +29,15 @@ func (p *sendPacer) trimBurst(now time.Time, charge int) {
 		if p.packetFloor == 0 {
 			return
 		}
-		keep = p.Burst() / 2
+		full := p.Burst()
+		keep = full / 2
 		if charge < keep {
 			return
+		}
+		if p.partialCredit {
+			// Bound this batch plus the remaining credit to 1.5 buckets.
+			// Keep the stricter half-bucket cap on smaller sockets.
+			keep += full - charge
 		}
 	}
 	if excess := int(p.TokensAt(now)) - keep; excess > 0 {
@@ -401,6 +408,7 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 					p.packetFloor = min(mtuLimit, mtu+mtu/8)
 				case budget < 256<<10:
 					p.packetFloor = mtu / 2
+					p.partialCredit = true
 				}
 			}
 		}
@@ -444,14 +452,31 @@ func (a *sendControl) uncappedFEC(k *KCP) bool {
 	return a.unlimited && a.dataShards > 0 && k.fecAckLimit > 0
 }
 
+// A moderate duplex flight can take several writes to fill a codeword.
+// Use the same isolated-loss evidence at both ends of the ACK clock.
+func (a *sendControl) spacedFEC(k *KCP) bool {
+	return a != nil && a.uncappedFEC(k) && a.singleGroup() && k.rx_srtt > 8 &&
+		a.speed == a.baseRate && !a.queueDrop && k.rmt_wnd != 0 &&
+		k.snd_buf.Len() >= 2*a.dataShards && k.snd_buf.Len() < 8*a.dataShards
+}
+
+// An interleaving peer and three quarters of a window still in flight
+// allow a paced client to skip the intermediate 256-packet probe.
+func (a *sendControl) earlyPacedProbe(k *KCP) bool {
+	return a.probeLimit > 0 && k.snd_wnd >= a.maxWindow && k.snd_wnd < a.longWindow &&
+		k.snd_wnd >= a.longWindow/2 && k.interleavedFEC() &&
+		k.snd_buf.Len() >= int(k.snd_wnd-k.snd_wnd/4) && k.minRTT > int32(2*k.interval) &&
+		k.rx_srtt <= k.minRTT+k.minRTT/8 && a.cleanFlight(k)
+}
+
 // Use the same ceiling for checking an early probe and applying growth.
-// A busy paced client can take one extra step after reaching 256 packets
-// if the peer is also interleaving and delivery is clean. Recheck the
-// evidence every sample, without changing the rate or burst bucket.
+// A busy paced client can take one extra step if the peer is interleaving
+// and delivery is clean. Recheck on each sample without changing the rate
+// or burst bucket.
 func (a *sendControl) longLimit(k *KCP) uint32 {
 	limit := a.longWindow
 	if !a.unlimited && limit >= a.maxWindow && k.minRTT > 8 {
-		if k.snd_wnd >= limit && k.interleavedFEC() && a.cleanFlight(k) {
+		if (k.snd_wnd >= limit && k.interleavedFEC() && a.cleanFlight(k)) || a.earlyPacedProbe(k) {
 			limit *= 2
 		}
 		limit = min(limit, a.pacedFlight(k.minRTT))
@@ -475,7 +500,7 @@ func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
 			// trying the extra window. All three ceilings still apply.
 			long := rtt > int32(8*k.interval)
 			saturated := rtt > int32(2*k.interval) && k.snd_buf.Len() >= int(current-current/4)
-			if a.uncappedFEC(k) && (long || saturated) && a.cleanFlight(k) && k.rx_srtt <= rtt+rtt/8 {
+			if a.earlyPacedProbe(k) || a.uncappedFEC(k) && (long || saturated) && a.cleanFlight(k) && k.rx_srtt <= rtt+rtt/8 {
 				return min(3*current, limit)
 			}
 			return min(2*current, limit)
@@ -534,6 +559,14 @@ func (s *UDPSession) feedback(acked uint32) sendFeedback {
 		return sendProgress
 	}
 	timeouts := retries - (k.ackRetries - a.ackRetries)
+	// Before any reply, a handful of opening segments can time out
+	// repeatedly. Their own RTO already backs off. Don't also reduce
+	// the window and ACK rate of the transfer that follows.
+	if k.timeouts.pacing == a && a.unlimited && a.dataShards > 0 && k.rmt_wnd != 0 &&
+		k.rx_srtt == 0 && k.minRTT < 0 && k.snd_una == 0 && k.rcv_nxt == 0 &&
+		k.snd_nxt > 0 && k.snd_nxt <= 4 && k.snd_queue.Len() == 0 && timeouts == retries {
+		return sendHold
+	}
 	sparse := retries <= uint64(acked)/32
 
 	healthyFEC := e != nil && k.timeouts.pacing == a && k.rmt_wnd != 0 &&
