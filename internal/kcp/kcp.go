@@ -1001,6 +1001,9 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 			}
 
 			if needsend {
+				if a := kcp.timeouts.pacing; a != nil && segment.fastack == 0xFFFFFFFF {
+					a.noteRetry(segment.sn)
+				}
 				current = currentMs()
 				segment.xmit++
 				segment.ts = current

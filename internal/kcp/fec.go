@@ -518,6 +518,27 @@ type fecPair struct {
 	second          *fecEncoder
 	left            int
 	pending, parity [][]byte
+	burstStart      uint32
+	burstCount      int
+}
+
+// A full flight can consist of small writes spaced a timer tick apart.
+// Only start a pair if two groups are queued or arriving within the
+// receiver's repair grace. Otherwise send parity after a single group.
+// encode always finishes any pair already in progress.
+func (p *fecPair) ready(now uint32, queued, dataShards int) bool {
+	if p.burstCount == 0 || repairGrace(now, p.burstStart) == 0 {
+		p.burstStart, p.burstCount = now, 0
+	}
+	p.burstCount++
+	if p.burstCount >= 2*dataShards {
+		// Keep one group's worth of credit across a continuous burst.
+		// Queued packets can start a pair but only consumed packets
+		// replenish this credit.
+		p.burstStart, p.burstCount = now, dataShards
+		return true
+	}
+	return p.burstCount+queued >= 2*dataShards
 }
 
 func (p *fecPair) takePending() [][]byte {

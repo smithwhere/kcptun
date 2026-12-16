@@ -147,12 +147,22 @@ func (k *KCP) resetTimeoutBudget() {
 // without stretching fast retries, repeated timeouts, or a lone packet.
 func (k *KCP) initialRTO(flight int) uint32 {
 	a := k.timeouts.pacing
-	if a == nil || flight < 2 || k.rx_srtt <= 8 || a.speed == 0 || a.limit() == rate.Inf {
+	if a == nil || flight < 2 || k.rx_srtt <= 8 || a.speed == 0 {
+		return k.rx_rto
+	}
+	rtt := uint32(k.rx_srtt)
+	if a.limit() == rate.Inf {
+		// On a busy FEC flight, parity and the resulting cumulative
+		// ACK can cross a timer boundary even without a local pacer.
+		// Never add slack on top of an already variable RTT.
+		if a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
+			grace := min(k.interval, rtt/4, 10)
+			return max(k.rx_rto, min(IKCP_RTO_MAX, rtt+k.interval+grace))
+		}
 		return k.rx_rto
 	}
 	speed := uint64(a.speed)
 	ms := (2000*uint64(flight)*a.wireBytes + speed - 1) / speed
-	rtt := uint32(k.rx_srtt)
 	// Flight size is an upper bound, since some segments can already be
 	// on the wire. Cap the allowance at one RTT and at 50 ms.
 	slack := uint32(min(ms, uint64(rtt), 50))
@@ -210,6 +220,28 @@ type sendControl struct {
 	probeLimit      uint32 // zero for sockets outside the bounded probe range
 	unlimited       bool
 	hadLoss         bool
+	dataShards      int
+	parityShards    int
+	lastRetry       uint32
+	retryRun        int
+	burstTicks      int
+}
+
+// A run of ACK-driven retries spanning the parity budget suggests burst
+// loss. Ignore timer batches and isolated retries. Bound the preference
+// by feedback periods, including idle ones.
+func (a *sendControl) noteRetry(sn uint32) {
+	if a.parityShards == 0 {
+		return
+	}
+	if sn != a.lastRetry+1 {
+		a.retryRun = 0
+	}
+	a.lastRetry = sn
+	a.retryRun++
+	if a.retryRun >= max(2, a.parityShards) {
+		a.burstTicks = 16
+	}
 }
 
 const minAutoRate = 1 << 20
@@ -247,6 +279,8 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 		}
 		a.wireBytes = uint64(mtu)
 		if fec := s.fecEncoder; fec != nil {
+			a.dataShards = fec.dataShards
+			a.parityShards = fec.parityShards
 			a.wireBytes = uint64((mtu*fec.shardSize + fec.dataShards - 1) / fec.dataShards)
 		}
 	}
@@ -312,7 +346,7 @@ func (a *sendControl) pacedFlight(rtt int32) uint32 {
 // Prefer the shortest sample from this interval so transient queueing
 // does not increase the window. The token bucket's burst stays unchanged.
 func (a *sendControl) growWindow(current, acked, peer uint32, rtt int32, fast bool) uint32 {
-	// Beyond the role's normal limit require a full clean window and
+	// Beyond the role's normal limit require a full window of progress and
 	// peer credit. The KCP sender also applies the live peer window.
 	if a.pacer != nil && a.longWindow > a.maxWindow && a.speed == a.baseRate &&
 		rtt > 8 && current >= a.maxWindow && !a.hadLoss {
@@ -351,6 +385,48 @@ func (a *sendControl) growWindow(current, acked, peer uint32, rtt int32, fast bo
 	return min(target, current+step)
 }
 
+type sendFeedback uint8
+
+const (
+	sendProgress sendFeedback = iota
+	sendHold
+	sendBackoff
+)
+
+// Classify feedback using this session's counters only. On a long FEC
+// path a repair can race the RTO. Halving on each such timeout can shrink
+// the flight below a codeword and cause more timeouts.
+func (s *UDPSession) feedback(acked uint32) sendFeedback {
+	k, a, e := s.kcp, s.adaptive, s.fecEncoder
+	if a.queueDrop {
+		return sendBackoff
+	}
+	retries := k.retransmits - a.retransmits
+	if retries == 0 {
+		return sendProgress
+	}
+	timeouts := retries - (k.ackRetries - a.ackRetries)
+	sparse := retries <= uint64(acked)/32
+
+	// Require two codewords of progress, peer credit and little RTT
+	// inflation. Manual controls and small sockets keep their old policy.
+	if e != nil && a.unlimited && k.timeouts.pacing == a && k.rmt_wnd != 0 &&
+		k.minRTT > 8 && k.rx_srtt <= k.minRTT+k.minRTT/4 &&
+		acked >= uint32(2*e.dataShards) &&
+		retries <= uint64(acked)/8 && timeouts <= uint64(acked)/16 {
+		// Only a full window with sparse retries may probe for growth.
+		if acked >= k.snd_wnd && sparse && timeouts <= uint64(acked)/64 {
+			return sendProgress
+		}
+		return sendHold
+	}
+	// A few ACK-driven retries alone need not indicate a full queue.
+	if sparse && timeouts == 0 {
+		return sendHold
+	}
+	return sendBackoff
+}
+
 // Sample on the existing KCP update clock. Busy paths can probe sooner,
 // but losses and recovery still use the normal cooldown.
 func (s *UDPSession) adjustSend(now time.Time) {
@@ -358,10 +434,11 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	if a == nil {
 		return
 	}
-	retries := k.retransmits - a.retransmits
-	loss := a.queueDrop || retries != 0
 	acked := k.snd_una - a.una
 	rtt := k.minRTT
+	busy := acked >= k.snd_wnd
+	feedback := s.feedback(acked)
+	loss := feedback != sendProgress
 	// Short paths need two clean windows to probe. On longer paths a
 	// full window of ACKs can advance the paced flight estimate sooner.
 	fast := a.pacer != nil && rtt >= 0 && rtt <= 8 &&
@@ -370,7 +447,6 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	if !loss && acked > 0 && a.maxWindow > 0 {
 		window = a.growWindow(k.snd_wnd, acked, k.rmt_wnd, rtt, fast)
 	}
-	busy := acked >= k.snd_wnd
 	probeRate := fast && a.speed < a.probeLimit
 	probeWindow := busy && window > k.snd_wnd && (rtt > 8 || fast && a.unlimited)
 	earlyProbe := !loss && !a.hadLoss && a.speed >= a.baseRate && k.snd_wnd >= a.baseWindow &&
@@ -380,15 +456,14 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	}
 	a.next = now.Add(min(time.Second, max(100*time.Millisecond, 2*time.Duration(k.rx_srtt)*time.Millisecond)))
 	a.hadLoss = loss
+	a.retryRun = 0
+	if a.burstTicks > 0 {
+		a.burstTicks--
+	}
 	k.minRTT = -1
-	ackRetries := k.ackRetries - a.ackRetries
-	// A few ACK-driven retries on a moving stream need not indicate a
-	// full queue. Hold both limits and suppress probes for this interval.
-	// A timeout, a local drop or stalled ACKs always warrants backoff.
-	hold := !a.queueDrop && retries > 0 && retries == ackRetries && retries <= uint64(acked)/32
 	a.ackRetries = k.ackRetries
 	a.queueDrop, a.retransmits, a.una = false, k.retransmits, k.snd_una
-	if hold || (!loss && acked == 0) {
+	if feedback == sendHold || (!loss && acked == 0) {
 		return
 	}
 	if a.maxWindow > 0 {
