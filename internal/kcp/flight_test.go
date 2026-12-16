@@ -1,6 +1,7 @@
 package kcp
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 	"testing/synctest"
@@ -451,4 +452,253 @@ func TestPacedBurstAfterLateWakeup(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Rising RTT may defer the first expiry, but never past the original
+// transmission's cap. ACK-driven recovery can interrupt that wait.
+func TestFlightRTORecheck(t *testing.T) {
+	for _, tc := range []string{"deadline", "fast", "manual"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k := NewKCP(1, func([]byte, int) {})
+				s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0)}
+				s.SetNoDelay(1, 10, 2, 1)
+				s.SetWindowSize(128, 512)
+				s.EnableAdaptiveSend(4<<20, 1350, true, true)
+				k.rx_srtt, k.rx_rto, k.fecAckLimit = 40, 50, 10
+				if k.initialRTO(19) != 50 || k.initialRTO(20) != 90 || k.initialRTO(79) != 90 || k.initialRTO(80) != 60 {
+					t.Fatal("unexpected flight boundary")
+				}
+				k.rmt_wnd = 0
+				if k.initialRTO(20) != 60 {
+					t.Fatal("extended a closed remote window")
+				}
+				k.rmt_wnd = 128
+				for range 20 {
+					k.Send([]byte{1})
+				}
+				k.flush(flushEvent)
+				first := k.snd_buf.at(0)
+				start := first.ts
+				check := func(delay uint32) {
+					t.Helper()
+					if first.resendts-start != delay || first.rto != 50 || k.retransmits != 0 || k.timeouts.used != 0 {
+						t.Fatalf("deadline=%d base=%d retries=%d budget=%d", first.resendts-start, first.rto, k.retransmits, k.timeouts.used)
+					}
+				}
+				check(90)
+				k.rx_rto = 95
+				time.Sleep(90 * time.Millisecond)
+				k.flush(IKCP_FLUSH_FULL)
+				check(95)
+				switch tc {
+				case "fast":
+					first.fastack = 2
+					k.flush(IKCP_FLUSH_FULL)
+					if k.ackRetries != 1 || first.xmit != 2 || first.resendts-first.ts != 95 || k.flightRTO(first, 20) != 0 {
+						t.Fatal("delayed a fast retransmission")
+					}
+				case "manual":
+					s.SetRateLimit(0)
+					if first.resendts-start != 50 || k.flightRTO(first, 20) != 0 {
+						t.Fatal("retained a deadline after switching to manual pacing")
+					}
+				default:
+					k.rx_rto = 200
+					time.Sleep(5 * time.Millisecond)
+					k.flush(flushEvent)
+					check(100)
+					time.Sleep(5 * time.Millisecond)
+					k.flush(IKCP_FLUSH_FULL)
+					if first.xmit != 2 || k.retransmits != 2 || k.ackRetries != 0 {
+						t.Fatal("failed to send the two timeout probes at the cap")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestModerateTimeoutProbe(t *testing.T) {
+	for _, tc := range []struct {
+		n         int
+		unlimited bool
+		wait      uint32
+	}{{19, true, 10}, {20, true, 40}, {39, false, 10}, {40, false, 40}} {
+		b := timeoutBudget{pacing: &sendControl{unlimited: tc.unlimited, dataShards: 10}}
+		probe := func(ms uint32) uint32 { return b.delay(ms, tc.n, 40) }
+		if probe(0) != 0 || probe(0) != 0 || probe(0) != tc.wait {
+			t.Fatalf("wrong probe schedule for %+v", tc)
+		}
+		if tc.wait == 40 && (probe(80) != 0 || probe(80) != 0 || probe(80) != 1) {
+			t.Fatal("a late callback restarted the probe instead of draining")
+		}
+	}
+}
+
+func shortWriteSession(capacity int) *UDPSession {
+	s := &UDPSession{fecEncoder: newFECEncoder(10, 3, 0), headerSize: fecHeaderSizePlus2, chPostProcessing: make(chan sendRequest, capacity)}
+	s.kcp = NewKCP(1, func(b []byte, n int) {
+		v := defaultBufferPool.Get()[:s.headerSize+n]
+		copy(v[s.headerSize:], b[:n])
+		s.enqueuePostProcessing(sendRequest{buffer: v})
+	})
+	s.SetNoDelay(1, 10, 2, 1)
+	s.SetWindowSize(128, 512)
+	s.EnableAdaptiveSend(4<<20, 1350, true, true)
+	k := s.kcp
+	k.rmt_wnd = 128
+	k.rx_srtt, k.rx_rto, k.fecAckLimit, k.fecGap = 40, 50, 10, 1
+	for range 3 {
+		s.adaptive.noteGap(1)
+	}
+	return s
+}
+
+func TestShortWriteParity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := shortWriteSession(64)
+		k := s.kcp
+		peer := &UDPSession{kcp: NewKCP(1, func([]byte, int) {}), fecDecoder: newFECDecoder(10, 3)}
+		peer.kcp.WndSize(128, 128)
+		// Fill three normal codewords and lose the next, short PUSH.
+		write := func(n int) {
+			t.Helper()
+			if got, err := s.Write(make([]byte, n)); got != n || err != nil {
+				t.Fatalf("write=%d err=%v", got, err)
+			}
+		}
+		write(30 * int(k.mss))
+		write(32)
+		if len(s.chPostProcessing) != 40 || k.snd_nxt != 31 || s.fecSlot != 0 {
+			t.Fatal("short write did not close the group")
+		}
+		for i := range 40 {
+			r := <-s.chPostProcessing
+			if i > 30 {
+				p := r.buffer[s.headerSize:]
+				if len(p) != IKCP_OVERHEAD || p[4] != IKCP_CMD_WINS || binary.LittleEndian.Uint32(p[12:]) == 0 {
+					t.Fatal("unexpected window advertisement")
+				}
+			}
+			ecc := s.fecEncoder.encode(r.buffer, maxFECEncodeLatency)
+			if i != 30 {
+				peer.kcpInput(r.buffer)
+			}
+			for _, v := range ecc {
+				peer.kcpInput(v)
+			}
+			defaultBufferPool.Put(r.buffer)
+		}
+		if peer.kcp.rcv_nxt != 31 || peer.kcp.rcv_queue.Len() != 31 || peer.kcp.rcv_queue.at(30).data == nil || len(peer.kcp.rcv_queue.at(30).data) != 32 {
+			t.Fatal("parity failed to recover the short write")
+		}
+		write(1)
+		if len(s.chPostProcessing) != 1 {
+			t.Fatal("reused the short-write credit")
+		}
+		time.Sleep(9 * time.Millisecond)
+		s.adjustSend(time.Now())
+		if len(s.chPostProcessing) != 1 {
+			t.Fatal("closed before one idle tick")
+		}
+		time.Sleep(time.Millisecond)
+		s.adjustSend(time.Now())
+		if len(s.chPostProcessing) != 10 || s.adaptive.tailTicks != 0 {
+			t.Fatal("did not close the idle tail once")
+		}
+		write(1)
+		time.Sleep(10 * time.Millisecond)
+		s.adjustSend(time.Now())
+		if len(s.chPostProcessing) != 11 {
+			t.Fatal("idle write renewed its own credit")
+		}
+		for len(s.chPostProcessing) > 0 {
+			defaultBufferPool.Put((<-s.chPostProcessing).buffer)
+		}
+	})
+}
+
+func TestShortWriteGuards(t *testing.T) {
+	for _, tc := range []string{"manual", "immediate", "duplicate", "pressure", "burst", "repeated retries", "no credit", "no peer credit", "limited queue", "oob"} {
+		t.Run(tc, func(t *testing.T) {
+			s := shortWriteSession(10)
+			a, k := s.adaptive, s.kcp
+			for range 20 {
+				k.snd_buf.Push(segment{xmit: 1, sn: k.snd_nxt, resendts: currentMs() + 200})
+				k.snd_nxt++
+			}
+			a.tailBytes = 30 * int(k.mss)
+			switch tc {
+			case "manual":
+				s.SetRateLimit(0)
+			case "immediate":
+				s.SetACKNoDelay(true)
+			case "duplicate":
+				s.SetDUP(1)
+			case "pressure":
+				a.queueDrop = true
+			case "burst":
+				a.tailTicks = 2
+				a.noteGap(4)
+			case "repeated retries":
+				a.tailTicks = 2
+				for _, sn := range []uint32{1, 2, 3, 8, 9, 10} {
+					a.noteRetry(sn)
+				}
+			case "no credit":
+				a.tailBytes = 0
+			case "no peer credit":
+				k.rmt_wnd = 0
+			case "limited queue":
+				s.chPostProcessing = make(chan sendRequest, 9)
+			case "oob":
+				if err := s.enqueuePostProcessing(sendRequest{oob: true}); err != nil || s.fecSlot != 0 {
+					t.Fatal("OOB consumed a shard position")
+				}
+				<-s.chPostProcessing
+				return
+			}
+			if _, err := s.Write([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if tc == "no peer credit" {
+				want = 0
+			}
+			if n := len(s.chPostProcessing); n != want || a.tailTicks != 0 || s.fecSlot != want {
+				t.Fatalf("got %d outputs, slot=%d ticks=%d", n, s.fecSlot, a.tailTicks)
+			}
+			for len(s.chPostProcessing) > 0 {
+				defaultBufferPool.Put((<-s.chPostProcessing).buffer)
+			}
+		})
+	}
+}
+
+// The peer may have less parity than the local encoder.
+func TestShortWriteGapPair(t *testing.T) {
+	for _, p := range []int{1, 2} {
+		synctest.Test(t, func(t *testing.T) {
+			s := shortWriteSession(16)
+			k := s.kcp
+			s.fecDecoder = newFECDecoder(10, p)
+			s.adaptive.tailTicks = 2
+			for range 20 {
+				k.snd_buf.Push(segment{xmit: 1, sn: k.snd_nxt, resendts: currentMs() + 200})
+				k.snd_nxt++
+			}
+			s.kcpInput(fecPackets(t, 10, p)[2])
+			k.flush(IKCP_FLUSH_FULL)
+			if k.interleavedFEC() || len(s.chPostProcessing) != 2-p {
+				t.Fatalf("wrong ACK policy with %d parity shards", p)
+			}
+			time.Sleep(10 * time.Millisecond)
+			k.flush(IKCP_FLUSH_FULL)
+			if len(s.chPostProcessing) != 1 {
+				t.Fatal("missed the repair deadline")
+			}
+			defaultBufferPool.Put((<-s.chPostProcessing).buffer)
+		})
+	}
 }

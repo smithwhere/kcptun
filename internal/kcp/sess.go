@@ -134,6 +134,7 @@ type (
 		// FEC codec
 		fecDecoder *fecDecoder
 		fecEncoder *fecEncoder
+		fecSlot    int // accepted KCP datagrams modulo the data shard count, under mu
 
 		// settings
 		remote     net.Addr   // remote peer address
@@ -371,7 +372,9 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 				// put the packets on wire immediately if the inflight window is full
 				// or if we've specified write no delay(NO merging of outgoing bytes)
 				// we don't have to wait until the periodical update() procedure uncorks.
+				before := s.kcp.snd_nxt
 				s.kcp.flush(flushEvent)
+				s.checkShortWrite(n, before)
 			}
 			s.mu.Unlock()
 			atomic.AddUint64(&DefaultSnmp.BytesSent, uint64(n))
@@ -392,6 +395,48 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 			return 0, errors.WithStack(io.ErrClosedPipe)
 		}
 	}
+}
+
+// Charge three groups of application data for each short-write
+// opportunity, so tiny writes by themselves cannot keep adding parity.
+// Only a PUSH actually released by this write can claim the credit.
+func (s *UDPSession) checkShortWrite(n int, before uint32) {
+	k := s.kcp
+	a := k.timeouts.pacing
+	if a == nil || !a.unlimited || a.dataShards == 0 || a.dataShards < 2*a.parityShards {
+		return
+	}
+	// Retain a byte floor even when the configured MTU is tiny.
+	budget := 3 * a.dataShards * max(512, int(k.mss))
+	a.tailBytes = min(budget, a.tailBytes+n)
+	if a.tailBytes == budget && n > 0 && n < int(k.mss)/2 && k.snd_nxt == before+1 && a.spacedFEC(k) {
+		if s.finishFECTail(a) {
+			a.tailTicks = 2
+		}
+	}
+}
+
+// Advance up to one group with ordinary window advertisements. An
+// interleaved pair already in progress still finishes normally. WINS
+// carries no stream data and elicits no ACK. Caller holds mu, so no
+// other producer can spend the checked queue capacity.
+func (s *UDPSession) finishFECTail(a *sendControl) bool {
+	k := s.kcp
+	left := a.dataShards - s.fecSlot
+	if s.fecSlot == 0 || left > min(9, 3*a.parityShards) || s.dup != 0 || s.writeDelay ||
+		k.interval > IKCP_INTERVAL || k.snd_queue.Len() != 0 ||
+		cap(s.chPostProcessing)-len(s.chPostProcessing) < left {
+		return false
+	}
+	a.tailBytes = 0
+	// An old advertisement must never look like a connection reset
+	// (SN zero) if a new conversation has reused the UDP address.
+	win := segment{conv: k.conv, cmd: IKCP_CMD_WINS, sn: 1, wnd: k.wnd_unused(), una: k.rcv_nxt}
+	for range left {
+		win.encode(k.buffer)
+		k.output(k.buffer, IKCP_OVERHEAD)
+	}
+	return true
 }
 
 func (s *UDPSession) isClosed() bool {
@@ -1006,10 +1051,19 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
 		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay && !a.singleGroup() &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
-		req.preferPair = a.preferPair(s.kcp)
+		// After a short write, require a dense batch before pairing.
+		// A few adjacent retries alone can keep two slow groups
+		// waiting for each other across many subsequent writes.
+		req.preferPair = a.preferPair(s.kcp) && (a.tailTicks == 0 || s.kcp.snd_buf.Len() >= 8*e.dataShards)
 	}
 	select {
 	case s.chPostProcessing <- req:
+		if e := s.fecEncoder; e != nil && !req.oob {
+			s.fecSlot++
+			if s.fecSlot == e.dataShards {
+				s.fecSlot = 0
+			}
+		}
 		return nil
 	default:
 		if s.adaptive != nil {
@@ -1137,6 +1191,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 			s.kcp.fecAckLimit = 0
 			if a := s.adaptive; a != nil && a.pacer != nil && a.maxWindow > 0 &&
 				!s.ackNoDelay && !s.fecDecoder.shouldTune && s.kcp.interval <= IKCP_INTERVAL {
+				s.kcp.fecPairLoss = s.fecDecoder.parityShards >= 2
 				s.kcp.fecAckLimit, s.kcp.fecGap = s.fecDecoder.ackGaps(f.seqid(), s.kcp.rcv_wnd)
 			}
 			pending := k.repairPending

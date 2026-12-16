@@ -592,6 +592,22 @@ after the initial 3 ms instead of waiting for the extended deadline.
 Reordering can cause a premature retry. The receiver keeps the group
 available for late repair.
 
+On these spaced duplex flows, a short write (less than half an MSS)
+can advance the next parity boundary. After three data groups' worth
+of application bytes, the sender can fill up to nine vacant slots with
+standard KCP window advertisements. Each carries the current cumulative
+ACK and consumes ordinary pacing credit. No application data is repeated.
+This requires at least twice as many data shards as parity shards, no
+queued data and room for the whole batch. A final partial group may use
+one more batch if the newest data remains unacknowledged after an idle
+tick. This trades some extra datagrams for a shorter wait for parity.
+
+For up to two feedback periods after a short write advances parity,
+in-order ACKs can batch in fours. Two adjacent losses can share the
+single-group repair wait if the decoder has enough parity. During this
+time, a moderate flight needs a dense batch to start an interleaved
+pair. A wide incoming gap or repeated bursts of retries end this policy.
+
 KCP timestamps data before UDP pacing. With both controls automatic, a
 finite pacing rate and a smoothed RTT above 8 ms, the first timeout for a
 multi-segment flight accounts for serialization in both directions. The
@@ -612,9 +628,20 @@ uses it when the peer is interleaving FEC. The sender uses the larger
 of the repair and serialization allowances and preserves a longer
 existing timeout.
 
+On sockets with at least 1 MiB of budget, delayed FEC ACKs and
+positive peer credit, two to fewer than eight groups in flight allow
+one extra smoothed RTT (up to 48 ms) in place of the ACK interval if
+longer. From two groups onward, the sender also rechecks the current
+RTO when a first transmission expires. Any extension based on that
+sample ends within twice the original base RTO and at most 100 ms
+beyond it. Both deadlines use the original send time. These waits can
+delay recovery when the path has actually lost data and no later
+packet triggers an ACK-driven retry.
+
 If several retransmission timers expire together, a fully automatic
 sender can normally retry two segments immediately. With FEC, a smoothed RTT
-above 8 ms and at least four groups of data in flight, it allows up to
+above 8 ms and at least four groups of data in flight (two groups on
+sockets with at least 1 MiB of budget), it allows up to
 one smoothed RTT (at most 48 ms) for ACKs before releasing more timeout
 retries in batches. For at least eight groups and a wait above 12 ms,
 only one probe is sent immediately. With at least 1 MiB of socket budget

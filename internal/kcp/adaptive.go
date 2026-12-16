@@ -187,6 +187,11 @@ func (k *KCP) initialRTO(flight int) uint32 {
 	paired := a.probeLimit > 0 && k.interleavedFEC()
 	if (a.unlimited || paired) && a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
 		deadline = max(deadline, min(IKCP_RTO_MAX, rtt+k.interval+k.repairAllowance()))
+		// A moderate duplex flight can span an entire ACK round.
+		// Cover a delayed round plus one repair, only on first send.
+		if a.uncappedFEC(k) && flight < 8*a.dataShards && k.rmt_wnd != 0 {
+			deadline = max(deadline, min(IKCP_RTO_MAX, rtt+min(rtt, 48)+k.repairAllowance()))
+		}
 	}
 	if a.limit() == rate.Inf {
 		return deadline
@@ -201,6 +206,18 @@ func (k *KCP) initialRTO(flight int) uint32 {
 	return max(deadline, min(IKCP_RTO_MAX, base+slack))
 }
 
+// The RTT can grow while a flight waits behind a slower link. Recheck
+// the latest RTO at expiry, bounded by the original send time and RTO.
+// A second check can never move the cap. Fast retries bypass this path.
+func (k *KCP) flightRTO(seg *segment, flight int) uint32 {
+	a := k.timeouts.pacing
+	if seg.xmit != 1 || a == nil || !a.uncappedFEC(k) || k.rmt_wnd == 0 ||
+		flight < 2*a.dataShards || k.rx_srtt <= 8 {
+		return 0
+	}
+	return min(k.rx_rto, seg.rto+min(seg.rto, 100))
+}
+
 // Return zero to send now or the time until a deferred retry in milliseconds.
 func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	if b.pacing == nil {
@@ -210,14 +227,18 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	// A late callback must be able to drain the deferred batch.
 	const shortWait = 12
 	elapsed := now - b.tick
-	if b.used == 0 || elapsed >= max(IKCP_RTO_NDL, 2*b.wait) {
-		// Retry up to two segments immediately. With two interleaved pairs
+	if b.used == 0 || (b.remaining == 0 || b.wait == 0) && elapsed >= max(IKCP_RTO_NDL, 2*b.wait) {
+		// Retry up to two segments immediately. With enough FEC groups
 		// outstanding, allow their replies up to one RTT before treating
 		// the rest as lost. Fast retries never enter this budget.
 		b.tick, b.used, b.probes = now, 1, 2
 		b.remaining = 0
 		b.wait = min(shortWait, uint32(max(0, srtt))/4)
-		if b.pacing.dataShards > 0 && flight >= 4*b.pacing.dataShards && srtt > 8 {
+		groups := 4
+		if b.pacing.unlimited {
+			groups = 2
+		}
+		if b.pacing.dataShards > 0 && flight >= groups*b.pacing.dataShards && srtt > 8 {
 			b.wait = min(48, uint32(srtt))
 			b.remaining = flight
 			// A large flight can be queued behind the same stalled
@@ -293,6 +314,8 @@ type sendControl struct {
 	burstTicks      int
 	singleGaps      uint8 // distinct leading one-segment gaps, saturated at three
 	gapTicks        uint8 // expire reverse-path evidence after clean or idle samples
+	tailBytes       int   // application bytes since the last early parity
+	tailTicks       int   // coalesce in-order ACKs while short writes close groups
 	promptACKs      int   // in-order ACKs after a slow repair, capped at one codeword
 	pairProbe       bool  // clean ACK progress after earlier isolated retries
 }
@@ -310,17 +333,21 @@ func (a *sendControl) noteRetry(sn uint32) {
 	a.lastRetry = sn
 	a.retryRun++
 	if a.retryRun >= max(2, a.parityShards) {
+		// Repeated bursts outweigh the short-write preference.
+		if a.burstTicks > 0 {
+			a.tailTicks = 0
+		}
 		a.burstTicks = 16
 	}
 }
 
 // Observe each new gap only once. Inbound gaps first influence spaced
-// writes, then dense traffic. Adjacent retries on the sending path win.
+// writes, then dense traffic. Repeated bursts on the sending path win.
 func (a *sendControl) noteGap(width uint32) {
 	switch {
 	case width >= uint32(max(3, a.parityShards)):
 		a.burstTicks = max(a.burstTicks, 4)
-		a.singleGaps, a.gapTicks = 0, 0
+		a.singleGaps, a.gapTicks, a.tailTicks = 0, 0, 0
 	case width == 1:
 		a.singleGaps = min(3, a.singleGaps+1)
 		a.gapTicks = 8
@@ -476,7 +503,8 @@ func (a *sendControl) uncappedFEC(k *KCP) bool {
 // A moderate duplex flight can take several writes to fill a codeword.
 // Use the same isolated-loss evidence at both ends of the ACK clock.
 func (a *sendControl) spacedFEC(k *KCP) bool {
-	return a != nil && a.uncappedFEC(k) && a.singleGroup() && k.rx_srtt > 8 &&
+	return a != nil && a.uncappedFEC(k) && k.rx_srtt > 8 &&
+		(a.singleGroup() || a.tailTicks > 0 && a.singleGaps >= 3) &&
 		a.speed == a.baseRate && !a.queueDrop && k.rmt_wnd != 0 &&
 		k.snd_buf.Len() >= 2*a.dataShards && k.snd_buf.Len() < 8*a.dataShards
 }
@@ -630,6 +658,16 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	if a == nil {
 		return
 	}
+	// After an interactive write, one last partial group may have
+	// no more data to carry its repair. Spend the remaining credit
+	// just once when the newest PUSH has been idle for a tick.
+	if a.tailTicks > 0 && a.tailBytes > 0 && k.timeouts.pacing == a && a.spacedFEC(k) {
+		last := k.snd_buf.at(k.snd_buf.Len() - 1)
+		if last.xmit == 1 && last.acked == 0 && currentMs()-last.ts >= k.interval {
+			s.finishFECTail(a)
+			a.tailTicks = 0
+		}
+	}
 	acked := k.snd_una - a.una
 	rtt := k.minRTT
 	busy := acked >= k.snd_wnd
@@ -658,6 +696,9 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		!loss && k.retransmits == a.retransmits && k.rx_srtt > 8
 	a.hadLoss = loss
 	a.promptACKs = 0
+	if a.tailTicks > 0 {
+		a.tailTicks--
+	}
 	a.retryRun = 0
 	if a.gapTicks > 0 {
 		a.gapTicks--
