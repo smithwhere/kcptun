@@ -111,6 +111,7 @@ type sendRequest struct {
 	buffer     []byte
 	oob        bool
 	interleave bool
+	preferPair bool
 }
 
 // OOB callback function
@@ -696,7 +697,9 @@ func (s *UDPSession) postProcess() {
 		// 1. FEC encoding
 		if s.fecEncoder != nil {
 			if !oob {
-				ecc = pair.encode(s.fecEncoder, buf, req.interleave, len(s.chPostProcessing) > 0)
+				queued := len(s.chPostProcessing)
+				allow := req.interleave && (req.preferPair || pair.ready(currentMs(), queued, s.fecEncoder.dataShards))
+				ecc = pair.encode(s.fecEncoder, buf, allow, queued > 0)
 			} else {
 				s.fecEncoder.encodeOOB(buf)
 				ecc = pair.takePending()
@@ -996,6 +999,9 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
 		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
+		// Preserve burst protection until selective ACKs give us
+		// evidence of the loss pattern on this particular flow.
+		req.preferPair = s.kcp.ackRetries == 0 || a.burstTicks > 0
 	}
 	select {
 	case s.chPostProcessing <- req:

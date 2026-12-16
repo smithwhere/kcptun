@@ -458,11 +458,12 @@ the flight window. With the same ACK and RTT evidence, an uncapped socket
 using both automatic controls can try up to twice its initial window,
 within the role's default window. Manual rates remain fixed.
 
-With both controls automatic and at least 1 MiB of socket budget, a clean
+With both controls automatic and at least 1 MiB of socket budget, a busy
 path with a minimum RTT above 8 ms can grow past the initial client limit.
 Each probe needs a full window of ACKs. It can at most double the window,
 bounded by the peer's advertised credit, half the socket budget including
-average FEC overhead, and 1,024 packets. Loss still triggers backoff.
+average FEC overhead, and 1,024 packets. The feedback rules below decide
+when to allow a probe, hold the limits or reduce them.
 
 For a 64 KiB to below 1 MiB budget, fully automatic sessions on a listener
 share one peak-rate token bucket. A multi-session client also shares one
@@ -479,6 +480,15 @@ On busy paths with a smoothed RTT above 8 ms and both controls automatic,
 the sender can alternate two adjacent FEC groups while preserving KCP
 data order. This requires two groups in flight, a combined group size of
 at most 64 datagrams, a KCP interval of at most 100 ms and delayed ACKs.
+The sender initially prefers pairs. After the first ACK-driven retry,
+it checks whether queued and recently processed datagrams can fill two
+groups within the 3 ms repair grace. A continuous burst can carry one
+group of credit into the next interval. With spaced writes, ordinary
+single groups release parity sooner. Consecutive ACK-driven retries
+covering the parity count (at least two segments) restore the preference
+for pairs for 16 feedback periods. Timeout batches do not trigger this
+switch. A pair in progress always finishes, even if the cadence changes.
+
 With 10 data and 3 parity shards per group, a run of five losses inside
 a fully interleaved pair costs each group at most three shards. No extra
 parity is sent. The receiver can hold selective ACKs for a repairable
@@ -496,14 +506,34 @@ one RTT and 50 ms. A longer existing timeout still wins. This can delay
 recovery of a genuine loss when no later ACK arrives. Fast retries and
 subsequent timeout backoff keep their original timing.
 
+Even without a rate cap, a busy FEC flight can wait for both parity and
+a delayed ACK. With both controls automatic, a smoothed RTT above 8 ms,
+an interval of at most 100 ms and at least two groups of data in flight,
+the first timeout allows up to one extra interval above the smoothed RTT
+plus one interval. The extra allowance is bounded by a quarter RTT and
+10 ms. A larger existing timeout is unchanged.
+
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
 retries are fast or early retransmissions, at most one per 32 newly
 acknowledged segments, the sender holds both limits and skips probing.
-A timeout, a local send queue drop or a higher retry ratio halves the
-automatic window and pacing rate once per interval. An unlimited session
-uses a finite reference rate of 128 times the buffer size per second,
+A timeout or higher retry ratio normally halves the automatic window and
+pacing rate once per interval. Local send queue drops always trigger this
+reduction. An unlimited session uses a finite reference rate of 128
+times the buffer size per second,
 capped at 1 GiB/s, before the first reduction.
+
+With FEC, both controls automatic and a buffer budget of at least 1 MiB,
+the sender can allow for a repair that races a retransmission timer.
+This requires peer credit, ACK progress covering at least two groups of
+data shards, a minimum RTT above 8 ms and a smoothed RTT no more than
+25% above that minimum. All counts are per session and feedback interval.
+
+| Delivery and retry evidence | Response |
+| --- | --- |
+| A full window acknowledged, at most one retry per 32 acknowledged segments and one timeout per 64 | Allow the usual bounded window probe and pacing recovery |
+| Otherwise, at most one retry per 8 acknowledged segments and one timeout per 16 | Hold both limits without probing |
+| More retries, a local queue drop or a retry with no ACK progress | Reduce both limits |
 
 After a reduction, a clean interval with a full window of ACKs can double
 the window and rate toward their targets. Lighter traffic recovers in
