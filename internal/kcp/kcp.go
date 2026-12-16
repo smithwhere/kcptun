@@ -939,6 +939,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		kcp.scanValid = true
 		var paced uint32
 		checkPacing := kcp.manual.rate != 0
+		var initialRTO uint32
 		for i, n := start, kcp.snd_buf.Len(); i < n; i++ {
 			segment := kcp.snd_buf.at(i)
 			needsend := false
@@ -947,8 +948,11 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 			}
 			if segment.xmit == 0 { // initial transmit
 				needsend = true
+				if initialRTO == 0 {
+					initialRTO = kcp.initialRTO(n)
+				}
 				segment.rto = kcp.rx_rto
-				segment.resendts = current + segment.rto
+				segment.resendts = current + initialRTO
 			} else if segment.fastack >= resent && segment.fastack != 0xFFFFFFFF { // fast retransmit
 				needsend = true
 				segment.fastack = 0xFFFFFFFF // must wait until RTO to reset

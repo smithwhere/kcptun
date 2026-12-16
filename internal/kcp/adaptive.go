@@ -12,7 +12,7 @@ import (
 type sendPacer struct {
 	*rate.Limiter
 	minCharge int
-	shared    *rate.Limiter // shared burst cap for a small listener or client pool
+	shared    *sharedPacer // shared burst cap for a small listener or client pool
 }
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
@@ -22,12 +22,20 @@ func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
 // sets the common peak. Each session keeps its own feedback and reservations.
 type PacingGroup struct {
 	once    sync.Once
-	limiter *rate.Limiter
+	limiter sharedPacer
 }
 
-func (g *PacingGroup) peak(speed uint32, burst int) *rate.Limiter {
-	g.once.Do(func() { g.limiter = rate.NewLimiter(rate.Limit(speed), burst) })
-	return g.limiter
+type sharedPacer struct {
+	*rate.Limiter
+	turn chan struct{}
+}
+
+func (g *PacingGroup) peak(speed uint32, burst int) *sharedPacer {
+	g.once.Do(func() {
+		g.limiter.Limiter = rate.NewLimiter(rate.Limit(speed), burst)
+		g.limiter.turn = make(chan struct{}, 1)
+	})
+	return &g.limiter
 }
 
 // SharePacing joins a client pool after the socket's budget has been read.
@@ -52,15 +60,19 @@ type manualPacing struct {
 	data, parity int
 }
 
-func (k *KCP) setManualPacing(p manualPacing) {
-	// A new rate invalidates any deadline extended under the old cap.
-	if k.manual.rate != 0 {
-		for seg := range k.snd_buf.ForEach {
-			if seg.acked == 0 && seg.xmit != 0 {
-				seg.resendts = seg.ts + seg.rto
-			}
+// A new pacing policy invalidates deadlines extended under the old policy.
+func (k *KCP) clearPacingDeadlines() {
+	for seg := range k.snd_buf.ForEach {
+		if seg.acked == 0 && seg.xmit != 0 && _itimediff(seg.resendts, seg.ts+seg.rto) > 0 {
+			seg.resendts = seg.ts + seg.rto
+			k.scanValid = false
 		}
-		k.scanValid = false
+	}
+}
+
+func (k *KCP) setManualPacing(p manualPacing) {
+	if k.manual.rate != 0 {
+		k.clearPacingDeadlines()
 	}
 	k.manual = p
 }
@@ -116,15 +128,42 @@ func (k *KCP) trimPacedTail() {
 // timeoutBudget is local to one automatically paced window. A delayed
 // batch of ACKs can make the entire flight appear to expire at once.
 type timeoutBudget struct {
-	enabled bool
-	tick    uint32
-	used    int
-	wait    uint32
+	pacing *sendControl // nil unless both rate and window are automatic
+	tick   uint32
+	used   int
+	wait   uint32
+}
+
+func (k *KCP) resetTimeoutBudget() {
+	if k.timeouts.pacing != nil {
+		k.clearPacingDeadlines()
+		k.timeouts = timeoutBudget{}
+	}
+}
+
+// KCP timestamps a segment before it reaches the UDP pacer. A busy
+// bidirectional flight can queue behind data on both legs, even on a clean
+// link. Give the first transmission a bounded serialization allowance,
+// without stretching fast retries, repeated timeouts, or a lone packet.
+func (k *KCP) initialRTO(flight int) uint32 {
+	a := k.timeouts.pacing
+	if a == nil || flight < 2 || k.rx_srtt <= 8 || a.speed == 0 || a.limit() == rate.Inf {
+		return k.rx_rto
+	}
+	speed := uint64(a.speed)
+	ms := (2000*uint64(flight)*a.wireBytes + speed - 1) / speed
+	rtt := uint32(k.rx_srtt)
+	// Flight size is an upper bound, since some segments can already be
+	// on the wire. Cap the allowance at one RTT and at 50 ms.
+	slack := uint32(min(ms, uint64(rtt), 50))
+	// The interval may have changed since the last RTT sample.
+	base := min(k.rx_rto, rtt+k.interval)
+	return max(k.rx_rto, min(IKCP_RTO_MAX, base+slack))
 }
 
 // Return zero to send now or the time until a deferred retry in milliseconds.
 func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
-	if !b.enabled {
+	if b.pacing == nil {
 		return 0
 	}
 	elapsed := now - b.tick
@@ -191,7 +230,10 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 	}
 	s.adaptive = a
 	k.ackBatch = 0
-	k.timeouts = timeoutBudget{enabled: window && pacing}
+	k.resetTimeoutBudget()
+	if window && pacing {
+		k.timeouts.pacing = a
+	}
 	if window {
 		// Leave room for kernel accounting, parity and control traffic.
 		a.maxWindow = k.snd_wnd

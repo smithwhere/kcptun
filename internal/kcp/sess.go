@@ -494,7 +494,7 @@ func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 			s.rateLimiter.Store(&sendPacer{Limiter: p.Limiter, minCharge: p.minCharge})
 		}
 		s.kcp.ackBatch = 0
-		s.kcp.timeouts = timeoutBudget{}
+		s.kcp.resetTimeoutBudget()
 		s.kcp.fecAckLimit = 0
 	}
 	s.kcp.WndSize(sndwnd, rcvwnd)
@@ -626,7 +626,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 	if s.adaptive != nil {
 		s.adaptive.pacer = nil
 		s.kcp.ackBatch = 0
-		s.kcp.timeouts = timeoutBudget{}
+		s.kcp.resetTimeoutBudget()
 		s.kcp.fecAckLimit = 0
 	}
 	p := manualPacing{rate: bytesPerSecond, overhead: s.headerSize}
@@ -794,7 +794,7 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 		if paced && !s.waitForPacing(limiter.Limiter, limiter.cost(bytesToSend)) {
 			return
 		}
-		if paced && limiter.shared != nil && !s.waitForPacing(limiter.shared, limiter.cost(bytesToSend)) {
+		if paced && limiter.shared != nil && !s.waitForSharedPacing(limiter.shared, limiter.cost(bytesToSend)) {
 			return
 		}
 		s.tx(batch)
@@ -809,6 +809,29 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
 		queue = queue[len(batch):]
 	}
+}
+
+// A late timer can release many future reservations at once. Keep only
+// one outstanding reservation per group and release it before socket I/O.
+func (s *UDPSession) waitForSharedPacing(p *sharedPacer, n int) bool {
+	select {
+	case p.turn <- struct{}{}:
+		// Already eligible packets can flush during Close.
+	default:
+		select {
+		case p.turn <- struct{}{}:
+			if s.isClosed() {
+				<-p.turn
+				s.stopTx.Store(true)
+				return false
+			}
+		case <-s.die:
+			s.stopTx.Store(true)
+			return false
+		}
+	}
+	defer func() { <-p.turn }()
+	return s.waitForPacing(p.Limiter, n)
 }
 
 // Keep close-time flushing within the configured rate. Once a waiting

@@ -468,6 +468,9 @@ For a 64 KiB to below 1 MiB budget, fully automatic sessions on a listener
 share one peak-rate token bucket. A multi-session client also shares one
 such bucket across its pool. The first eligible session supplies the burst
 and peak rate. Each session retains its own loss feedback and pacing.
+Only one sender at a time reserves future credit from this shared bucket.
+This limits bursts when several timers wake late, at the cost of some
+additional wait under contention. Closing a session cancels its wait.
 On Linux, a busy shared or overflowing listener can read ahead while the
 previous batch is processed in order. This uses the existing receive buffers
 and one additional worker per affected, owned UDP listener.
@@ -483,6 +486,15 @@ gap until the next timer flush. When an interleaved gap appears just before
 that flush on a longer path, allow up to 3 ms from the first observation
 for parity to arrive. A repaired gap can be acknowledged immediately.
 Incomplete groups and longer bursts may still need retransmissions.
+
+KCP timestamps data before UDP pacing. With both controls automatic, a
+finite pacing rate and a smoothed RTT above 8 ms, the first timeout for a
+multi-segment flight accounts for serialization in both directions. The
+estimate uses the current flight, MTU and average parity overhead. The
+allowance above one RTT plus an ACK interval is capped at the smaller of
+one RTT and 50 ms. A longer existing timeout still wins. This can delay
+recovery of a genuine loss when no later ACK arrives. Fast retries and
+subsequent timeout backoff keep their original timing.
 
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
