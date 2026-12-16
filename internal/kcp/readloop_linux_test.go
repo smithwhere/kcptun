@@ -149,11 +149,73 @@ func TestListenerReadAhead(t *testing.T) {
 func TestReadBatchWidth(t *testing.T) {
 	width := minReadBatch
 	for _, tc := range []struct{ read, want int }{
-		{0, 64}, {64, 128}, {33, 128}, {128, 256}, {256, 256}, {64, 128}, {32, 64}, {1, 64},
+		{0, 64}, {64, 128}, {33, 128}, {128, 256}, {256, 256}, {64, 128}, {32, 64}, {1, 64}, {96, 128},
 	} {
 		width = nextReadBatch(tc.read, width)
 		if width != tc.want {
 			t.Fatalf("read %d: next batch %d want %d", tc.read, width, tc.want)
 		}
+	}
+}
+
+func TestReadUDPBatchBurst(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	batch := ipv4.NewPacketConn(conn)
+	const width = 2
+	msgs := newReadBatch(conn)
+	for _, tc := range []struct {
+		queued, slots, want int
+		owned               bool
+	}{
+		{1, 8, 1, true},  // short read
+		{2, 8, 2, true},  // nonblocking retry gets EAGAIN
+		{3, 8, 3, true},  // drain the burst tail
+		{5, 8, 4, true},  // at most one extra batch
+		{3, 2, 2, true},  // no spare descriptors
+		{3, 8, 2, false}, // borrowed socket
+	} {
+		for i := range tc.queued {
+			if _, err := conn.WriteToUDP([]byte{byte(i)}, conn.LocalAddr().(*net.UDPAddr)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		n, err := readUDPBatch(batch, msgs[:tc.slots], width, tc.owned)
+		if err != nil || n != tc.want {
+			t.Fatalf("%+v: got %d packets, err %v", tc, n, err)
+		}
+		for i, msg := range msgs[:n] {
+			if msg.N != 1 || msg.Buffers[0][0] != byte(i) {
+				t.Fatalf("%+v: invalid packet at index %d", tc, i)
+			}
+		}
+		if n < tc.queued {
+			var tail [1]byte
+			if _, _, err := conn.ReadFromUDP(tail[:]); err != nil || tail[0] != byte(n) {
+				t.Fatalf("%+v: missing queued tail, got %v err %v", tc, tail, err)
+			}
+		}
+	}
+}
+
+type closingBatchConn struct{ batchConn }
+
+func (closingBatchConn) ReadBatch(b []ipv4.Message, flags int) (int, error) {
+	if flags == unix.MSG_DONTWAIT {
+		return -1, net.ErrClosed
+	}
+	return len(b), nil
+}
+
+func TestReadUDPBatchPreservesFirstRead(t *testing.T) {
+	n, err := readUDPBatch(closingBatchConn{}, make([]ipv4.Message, batchSize), minReadBatch, true)
+	if n != minReadBatch || err != net.ErrClosed {
+		t.Fatalf("got %d packets, err %v", n, err)
 	}
 }

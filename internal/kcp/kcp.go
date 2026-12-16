@@ -551,6 +551,15 @@ func (kcp *KCP) parse_una(una uint32) int {
 		}
 	}
 	kcp.snd_buf.Discard(count)
+	// A stream of expiries can keep the old drain phase alive across
+	// multiple windows. Retire it only after cumulative ACKs (not SACKs)
+	// clear the original flight, even if new data filled those slots.
+	if b := &kcp.timeouts; b.remaining > 0 {
+		b.remaining -= count
+		if b.remaining <= 0 {
+			*b = timeoutBudget{pacing: b.pacing}
+		}
+	}
 	if count > 0 && kcp.manual.rate != 0 {
 		kcp.trimPacedTail()
 	}
@@ -846,8 +855,13 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	if gap > 0 {
 		missing = kcp.rcv_buf.segments[0].sn - kcp.rcv_nxt
 	}
+	// A dense automatic sender can act on expiry between ticks. Spaced
+	// writes and paced sockets need the regular tick: a repair group can
+	// straddle several writes or pacing batches.
+	a := kcp.timeouts.pacing
+	dense := a != nil && a.uncappedFEC(kcp) && kcp.snd_buf.Len() >= 8*a.dataShards
 	var grace uint32
-	if kcp.repairPending && flushType == IKCP_FLUSH_FULL {
+	if kcp.repairPending && (flushType == IKCP_FLUSH_FULL || dense) {
 		now := currentMs()
 		grace = repairGrace(now, kcp.repairStart)
 		if kcp.interleavedFEC() && missing > kcp.fecGap/2 && missing <= kcp.fecGap {
@@ -855,14 +869,16 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 			grace = max(grace, limit-min(limit, now-kcp.repairStart))
 		}
 	}
-	hold := (flushType != IKCP_FLUSH_FULL || grace > 0) && gap > 0 && gap < kcp.fecAckLimit &&
+	canWait := grace > 0 || (flushType != IKCP_FLUSH_FULL && (!dense || kcp.rx_srtt <= 8))
+	hold := canWait && gap > 0 && gap < kcp.fecAckLimit &&
 		missing <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
 	// During duplex transfers an incidental write or UNA advance can
 	// flush one small ACK per packet. Coalesce at most three in-order
 	// ACKs. Explicit ACK flushes, repairs and the regular tick bypass it.
-	if flushType == flushEvent && gap == 0 && kcp.ackBatch > 0 && kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 &&
-		kcp.snd_buf.Len() >= kcp.ackBatch && len(kcp.acklist) < min(4, kcp.ackBatch) {
-		hold = true
+	if flushType == flushEvent && gap == 0 && kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && len(kcp.acklist) < 4 {
+		batch := kcp.ackBatch
+		hold = (batch > 0 && kcp.snd_buf.Len() >= batch && len(kcp.acklist) < batch) ||
+			(dense && a.singleGroup())
 	}
 	if !hold {
 		kcp.repairPending = false

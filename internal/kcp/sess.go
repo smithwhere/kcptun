@@ -813,13 +813,8 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 			}
 		}
 		s.tx(batch)
-		if paced && limiter.minCharge != 0 {
-			// Late timer wakeups must not give the next tiny-socket datagram
-			// a head start. Only the post-processing worker consumes tokens.
-			now := time.Now()
-			if credit := int(limiter.TokensAt(now)); credit > 0 {
-				limiter.AllowN(now, credit)
-			}
+		if paced && (limiter.minCharge != 0 || limiter.packetFloor != 0) {
+			limiter.trimBurst(time.Now(), charge)
 		}
 		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
 		queue = queue[len(batch):]
@@ -1009,7 +1004,7 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	}
 	// Decide under the session lock. The encoder runs on another goroutine.
 	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
-		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
+		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay && !a.singleGroup() &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
 		req.preferPair = a.preferPair(s.kcp)
 	}
@@ -1165,10 +1160,11 @@ func (s *UDPSession) kcpInput(data []byte) {
 			defaultBufferPool.Put(r)
 		}
 
-		// On a paced socket or a long path a full window can arrive just
+		// On a paced socket or a busy FEC path a full window can arrive just
 		// after a timer tick. Probe before waking the writer, under the
 		// same lock and with the same loss and credit checks as update.
-		if a := k.timeouts.pacing; a != nil && (a.probeLimit > 0 || a.longFECPath(k)) && k.snd_una != previousUNA &&
+		if a := k.timeouts.pacing; a != nil && k.snd_una != previousUNA &&
+			(a.probeLimit > 0 || a.uncappedFEC(k)) &&
 			!a.hadLoss && a.speed == a.baseRate && k.minRTT > 8 && k.snd_una-a.una >= k.snd_wnd &&
 			(k.snd_wnd < a.maxWindow || k.snd_wnd < a.longLimit(k)) {
 			s.adjustSend(time.Now())

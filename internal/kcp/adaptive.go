@@ -18,6 +18,26 @@ type sendPacer struct {
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
 
+// After a late wakeup, a small socket can receive two back-to-back
+// batches: one already reserved and another paid for by the elapsed
+// time. Keep credit for small writes but not for a second full burst.
+// Only the post-processing worker consumes the per-session bucket.
+func (p *sendPacer) trimBurst(now time.Time, charge int) {
+	keep := 0
+	if p.minCharge == 0 {
+		if p.packetFloor == 0 {
+			return
+		}
+		keep = p.Burst() / 2
+		if charge < keep {
+			return
+		}
+	}
+	if excess := int(p.TokensAt(now)) - keep; excess > 0 {
+		p.AllowN(now, excess)
+	}
+}
+
 // PacingGroup limits simultaneous bursts across automatic sessions on
 // one listener or in one multi-connection client. The first eligible session
 // sets the common peak. Each session keeps its own feedback and reservations.
@@ -129,10 +149,12 @@ func (k *KCP) trimPacedTail() {
 // timeoutBudget is local to one automatically paced window. A delayed
 // batch of ACKs can make the entire flight appear to expire at once.
 type timeoutBudget struct {
-	pacing *sendControl // nil unless both rate and window are automatic
-	tick   uint32
-	used   int
-	wait   uint32
+	pacing    *sendControl // nil unless both rate and window are automatic
+	tick      uint32
+	used      int
+	wait      uint32
+	remaining int // slots until cumulative ACKs retire the probed flight
+	probes    int
 }
 
 func (k *KCP) resetTimeoutBudget() {
@@ -182,22 +204,29 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	const shortWait = 12
 	elapsed := now - b.tick
 	if b.used == 0 || elapsed >= max(IKCP_RTO_NDL, 2*b.wait) {
-		// Retry two segments immediately. With two interleaved pairs
+		// Retry up to two segments immediately. With two interleaved pairs
 		// outstanding, allow their replies up to one RTT before treating
 		// the rest as lost. Fast retries never enter this budget.
-		b.tick, b.used = now, 1
+		b.tick, b.used, b.probes = now, 1, 2
+		b.remaining = 0
 		b.wait = min(shortWait, uint32(max(0, srtt))/4)
 		if b.pacing.dataShards > 0 && flight >= 4*b.pacing.dataShards && srtt > 8 {
 			b.wait = min(48, uint32(srtt))
+			b.remaining = flight
+			// A large flight can be queued behind the same stalled
+			// return path. Send a single probe before draining it.
+			if flight >= 8*b.pacing.dataShards && b.wait > shortWait {
+				b.probes = 1
+			}
 		}
 		return 0
 	}
 	// Drop the extra wait if a cumulative ACK leaves less than a pair.
 	if b.wait > shortWait && flight < 2*b.pacing.dataShards {
-		b.wait = shortWait
+		b.wait, b.probes = shortWait, 2
 	}
 	if elapsed < b.wait {
-		if b.used >= 2 {
+		if b.used >= b.probes {
 			return b.wait - elapsed
 		}
 		b.used++
@@ -206,8 +235,13 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	if elapsed != 0 {
 		b.tick, b.used, b.wait = now, 0, 0
 	}
-	// A simultaneous expiry can drain in 16 slots after the initial wait.
-	if b.used >= max(2, (flight+15)/16) {
+	// Spread the drain of a large FEC flight over up to 32 slots.
+	// A late wakeup must not release the entire window again.
+	slots := 16
+	if b.remaining > 0 {
+		slots = 32
+	}
+	if b.used >= max(2, (flight+slots-1)/slots) {
 		return 1
 	}
 	b.used++
@@ -237,7 +271,7 @@ type sendControl struct {
 	lastRetry       uint32
 	retryRun        int
 	burstTicks      int
-	singleGaps      uint8 // distinct leading one-segment gaps, saturated at two
+	singleGaps      uint8 // distinct leading one-segment gaps, saturated at three
 	gapTicks        uint8 // expire reverse-path evidence after clean or idle samples
 	pairProbe       bool  // clean ACK progress after earlier isolated retries
 }
@@ -259,16 +293,15 @@ func (a *sendControl) noteRetry(sn uint32) {
 	}
 }
 
-// Observe each new gap only once. Inbound gaps are a hint for spaced
-// duplex writes. Dense traffic can still pair by cadence, and adjacent
-// retries on the sending path always take precedence.
+// Observe each new gap only once. Inbound gaps first influence spaced
+// writes, then dense traffic. Adjacent retries on the sending path win.
 func (a *sendControl) noteGap(width uint32) {
 	switch {
 	case width >= uint32(max(3, a.parityShards)):
 		a.burstTicks = max(a.burstTicks, 4)
 		a.singleGaps, a.gapTicks = 0, 0
 	case width == 1:
-		a.singleGaps = min(2, a.singleGaps+1)
+		a.singleGaps = min(3, a.singleGaps+1)
 		a.gapTicks = 8
 	}
 }
@@ -281,6 +314,13 @@ func (a *sendControl) preferPair(k *KCP) bool {
 		return false
 	}
 	return k.ackRetries < 2 || a.pairProbe && !a.queueDrop && k.retransmits == a.retransmits
+}
+
+// A dense write can stop midway through an interleaved pair. After repeated
+// isolated gaps, finish one codeword at a time so at most one tail is left
+// unprotected. Evidence of a burst in either direction still wins.
+func (a *sendControl) singleGroup() bool {
+	return a.singleGaps >= 3 && a.retryRun < 2 && a.burstTicks == 0
 }
 
 const minAutoRate = 1 << 20
@@ -400,9 +440,8 @@ func (a *sendControl) cleanFlight(k *KCP) bool {
 		k.retransmits == a.retransmits && k.snd_buf.Len() >= int((k.snd_wnd+1)/2)
 }
 
-// With many ticks per RTT a clean ACK train can finish between samples.
-func (a *sendControl) longFECPath(k *KCP) bool {
-	return a.unlimited && a.dataShards > 0 && k.fecAckLimit > 0 && k.minRTT > int32(8*k.interval)
+func (a *sendControl) uncappedFEC(k *KCP) bool {
+	return a.unlimited && a.dataShards > 0 && k.fecAckLimit > 0
 }
 
 // Use the same ceiling for checking an early probe and applying growth.
@@ -432,9 +471,11 @@ func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
 		rtt > 8 && current >= a.maxWindow && !a.hadLoss {
 		limit := a.longLimit(k)
 		if acked >= current && limit > current {
-			// Fill one additional window on a clean long path. The
-			// socket budget, peer credit and absolute ceiling still apply.
-			if a.longFECPath(k) && a.cleanFlight(k) && k.rx_srtt <= rtt+rtt/8 {
+			// A shorter path needs stronger evidence of demand before
+			// trying the extra window. All three ceilings still apply.
+			long := rtt > int32(8*k.interval)
+			saturated := rtt > int32(2*k.interval) && k.snd_buf.Len() >= int(current-current/4)
+			if a.uncappedFEC(k) && (long || saturated) && a.cleanFlight(k) && k.rx_srtt <= rtt+rtt/8 {
 				return min(3*current, limit)
 			}
 			return min(2*current, limit)
