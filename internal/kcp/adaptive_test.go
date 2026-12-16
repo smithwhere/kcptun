@@ -51,6 +51,157 @@ func TestAdaptiveFeedbackAndRecovery(t *testing.T) {
 	}
 }
 
+func TestAdaptiveRetrySignals(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		acked                uint32
+		ackRetries, timeouts uint64
+		drop, backoff        bool
+	}{
+		{"isolated", 285, 1, 0, false, false},
+		{"boundary", 64, 2, 0, false, false},
+		{"dense", 63, 2, 0, false, true},
+		{"stalled", 0, 1, 0, false, true},
+		{"timeout", 285, 1, 1, false, true},
+		{"local drop", 285, 1, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := NewKCP(1, nil)
+			s := &UDPSession{kcp: k}
+			s.SetWindowSize(128, 512)
+			// Cross a sequence number wrap and ignore pre-activation retries.
+			k.snd_una = math.MaxUint32 - 10
+			k.retransmits, k.ackRetries = 7, 4
+			w, speed := s.EnableAdaptiveSend(128<<10, 1350, true, true)
+			p := s.rateLimiter.Load()
+			k.snd_una += tc.acked
+			k.retransmits += tc.ackRetries + tc.timeouts
+			k.ackRetries += tc.ackRetries
+			k.update_ack(1)
+			s.adaptive.queueDrop = tc.drop
+			now := s.adaptive.next
+			s.adjustSend(now)
+			if tc.backoff {
+				w, speed = w/2, speed/2
+			}
+			if k.snd_wnd != w || p.Limit() != rate.Limit(speed) {
+				t.Fatalf("window=%d rate=%v, want %d and %d", k.snd_wnd, p.Limit(), w, speed)
+			}
+			k.snd_una += 2 * w
+			k.update_ack(1)
+			s.adjustSend(now.Add(time.Millisecond))
+			if k.snd_wnd != w || p.Limit() != rate.Limit(speed) {
+				t.Fatal("probed during cooldown")
+			}
+			s.adjustSend(s.adaptive.next)
+			if k.snd_wnd < 32 || p.Limit() < 16<<20 {
+				t.Fatal("two clean windows did not restore initial limits")
+			}
+		})
+	}
+}
+
+func TestAdaptiveACKRetries(t *testing.T) {
+	k := NewKCP(1, func([]byte, int) {})
+	k.NoDelay(1, 10, 2, 1)
+	for range 3 {
+		k.Send([]byte("data"))
+	}
+	k.flush(IKCP_FLUSH_FULL)
+	for seg := range k.snd_buf.ForEach {
+		seg.fastack = seg.sn // one timeout, one early retry and one fast retry
+		seg.resendts = currentMs() - 1
+	}
+	k.flush(IKCP_FLUSH_FULL)
+	if k.retransmits != 3 || k.ackRetries != 2 {
+		t.Fatalf("total retries=%d, ACK-driven=%d", k.retransmits, k.ackRetries)
+	}
+}
+
+func TestAdaptiveACKClock(t *testing.T) {
+	acks := 0
+	k := NewKCP(1, func([]byte, int) { acks++ })
+	s := &UDPSession{kcp: k}
+	s.SetMtu(1350)
+	s.SetWindowSize(128, 512)
+	w, _ := s.EnableAdaptiveSend(208<<10, 1350, true, true)
+	if w != 52 {
+		t.Fatalf("unexpected initial window %d", w)
+	}
+	push := func(immediate bool) {
+		seg := segment{conv: k.conv, cmd: IKCP_CMD_PUSH, sn: k.rcv_nxt, wnd: 512}
+		buf := make([]byte, IKCP_OVERHEAD)
+		seg.encode(buf)
+		if ret := k.Input(buf, IKCP_PACKET_REGULAR, immediate); ret != 0 {
+			t.Fatalf("input returned %d", ret)
+		}
+	}
+	for range w/2 - 1 {
+		push(false)
+	}
+	if acks != 0 {
+		t.Fatal("flushed before half a window")
+	}
+	push(false)
+	if acks != 1 {
+		t.Fatal("waiting for the KCP timer with half a window pending")
+	}
+	push(true)
+	if acks != 2 {
+		t.Fatal("immediate ACK setting ignored")
+	}
+	s.SetRateLimit(0)
+	for range w {
+		push(false)
+	}
+	if acks != 2 {
+		t.Fatal("manual pacing kept the shorter ACK batch")
+	}
+	s.EnableAdaptiveSend(208<<10, 1350, true, true)
+	s.SetWindowSize(64, 512)
+	if k.ackBatch != 0 {
+		t.Fatal("manual window kept the shorter ACK batch")
+	}
+}
+
+func TestAdaptiveEarlyWindowProbe(t *testing.T) {
+	for _, tc := range []struct {
+		budget int
+		rtt    int32
+		rounds uint32
+	}{
+		{128 << 10, 40, 1}, // paced flight window
+		{1 << 20, 1, 2},    // uncapped short path
+	} {
+		k := NewKCP(1, nil)
+		s := &UDPSession{kcp: k}
+		s.SetWindowSize(1024, 1024)
+		w, _ := s.EnableAdaptiveSend(tc.budget, 1350, true, true)
+		p := s.rateLimiter.Load()
+		limit, burst := p.Limit(), p.Burst()
+		now := s.adaptive.next.Add(-time.Millisecond)
+		k.snd_una += tc.rounds*w - 1
+		k.update_ack(tc.rtt)
+		s.adjustSend(now)
+		if k.snd_wnd != w {
+			t.Fatalf("premature window probe with budget %d", tc.budget)
+		}
+		k.snd_una++
+		s.adjustSend(now)
+		if k.snd_wnd != 2*w || p.Limit() != limit || p.Burst() != burst {
+			t.Fatalf("budget %d: window=%d rate=%v burst=%d", tc.budget, k.snd_wnd, p.Limit(), p.Burst())
+		}
+		if limit == rate.Inf {
+			k.snd_una += 4 * w
+			k.update_ack(tc.rtt)
+			s.adjustSend(s.adaptive.next)
+			if k.snd_wnd != 2*w {
+				t.Fatal("uncapped probe exceeded twice the initial window")
+			}
+		}
+	}
+}
+
 func TestAdaptiveBoundsAndOverrides(t *testing.T) {
 	for _, tc := range []struct{ win, pace bool }{{true, false}, {false, true}, {false, false}, {true, true}} {
 		s := &UDPSession{kcp: NewKCP(1, nil), chPostProcessing: make(chan sendRequest)}

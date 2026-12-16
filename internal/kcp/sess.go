@@ -487,6 +487,7 @@ func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
 	if s.adaptive != nil && sndwnd > 0 {
 		s.adaptive.maxWindow = 0
+		s.kcp.ackBatch = 0
 	}
 	s.kcp.WndSize(sndwnd, rcvwnd)
 	s.mu.Unlock()
@@ -613,6 +614,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 	s.mu.Lock()
 	if s.adaptive != nil {
 		s.adaptive.pacer = nil
+		s.kcp.ackBatch = 0
 	}
 	s.rateLimiter.Store(&sendPacer{Limiter: limiter})
 	s.mu.Unlock()

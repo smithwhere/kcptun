@@ -235,6 +235,7 @@ func (h *segmentHeap) Has(sn uint32) bool {
 type KCP struct {
 	minRTT                                 int32  // lowest regular ACK sample since the last send-control tick
 	retransmits                            uint64 // local to this conversation, including fast and early retries
+	ackRetries                             uint64 // subset triggered by ACKs rather than a timeout
 	conv, mtu, mss, state                  uint32
 	snd_una, snd_nxt, rcv_nxt              uint32
 	ssthresh                               uint32
@@ -256,7 +257,8 @@ type KCP struct {
 	snd_buf   *RingBuffer[segment]
 	rcv_buf   *segmentHeap
 
-	acklist []ackItem
+	acklist  []ackItem
+	ackBatch int // optional lower ACK flush threshold, zero keeps the MTU default
 
 	buffer []byte
 	output output_callback
@@ -744,14 +746,11 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		// send out fastacks when interval timeouts, so the resending packets
 		// have to wait until then. Now, we try to flush as soon as we can.
 		kcp.flush(IKCP_FLUSH_FULL)
-	} else if len(kcp.acklist) >= int(kcp.mtu/IKCP_OVERHEAD) { // clocking
-		// This serves as the clock for low-latency network.(i.e. the latency is less than the interval.)
-		// If the other end is waiting for confirmations, it has to want until the interval timeouts then
-		// the flush() is triggered to send out the una & acks. In low-latency network, the interval time is too long to wait,
-		// so acks have to be sent out immediately when there are too many.
-		kcp.flush(IKCP_FLUSH_ACKONLY)
-	} else if ackNoDelay && len(kcp.acklist) > 0 { // testing(xtaci): ack immediately if acNoDelay is set
-		kcp.flush(IKCP_FLUSH_ACKONLY)
+	} else if n := len(kcp.acklist); n > 0 {
+		// Keep the peer moving when its window can fill before the next KCP tick.
+		if ackNoDelay || n >= int(kcp.mtu/IKCP_OVERHEAD) || kcp.ackBatch > 0 && n >= kcp.ackBatch {
+			kcp.flush(IKCP_FLUSH_ACKONLY)
+		}
 	}
 	return 0
 }
@@ -975,6 +974,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	}
 	if sum > 0 {
 		kcp.retransmits += sum
+		kcp.ackRetries += change
 		atomic.AddUint64(&DefaultSnmp.RetransSegs, sum)
 	}
 

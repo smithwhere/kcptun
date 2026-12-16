@@ -22,6 +22,7 @@ type sendControl struct {
 	next            time.Time
 	una             uint32
 	retransmits     uint64
+	ackRetries      uint64
 	queueDrop       bool
 	maxWindow       uint32        // role limit, zero for a fixed send window
 	baseWindow      uint32        // socket-sized starting window
@@ -30,7 +31,7 @@ type sendControl struct {
 	speed, baseRate uint32
 	probeLimit      uint32 // zero for sockets outside the bounded probe range
 	unlimited       bool
-	backedOff       bool
+	hadLoss         bool
 }
 
 const minAutoRate = 1 << 20
@@ -45,13 +46,23 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 	if budget <= 0 || mtu <= 0 || mtu > mtuLimit || (!window && !pacing) {
 		return k.snd_wnd, 0
 	}
-	a := &sendControl{next: time.Now().Add(100 * time.Millisecond), una: k.snd_una, retransmits: k.retransmits}
+	a := &sendControl{
+		next: time.Now().Add(100 * time.Millisecond), una: k.snd_una,
+		retransmits: k.retransmits, ackRetries: k.ackRetries,
+	}
 	s.adaptive = a
+	k.ackBatch = 0
 	if window {
 		// Leave room for kernel accounting, parity and control traffic.
 		a.maxWindow = k.snd_wnd
 		a.baseWindow = min(k.snd_wnd, uint32(max(4, budget/(3*mtu))))
 		k.snd_wnd = a.baseWindow
+		// Peers with similar socket budgets can fill their window before
+		// a full MTU of ACKs accumulates. Keep the ACK clock moving without
+		// forcing per-packet ACKs or adding traffic on tiny sockets.
+		if pacing && budget >= 64<<10 && a.baseWindow >= 4 && a.baseWindow <= k.mtu/IKCP_OVERHEAD {
+			k.ackBatch = int(a.baseWindow / 2)
+		}
 		a.wireBytes = uint64(mtu)
 		if fec := s.fecEncoder; fec != nil {
 			a.wireBytes = uint64((mtu*fec.shardSize + fec.dataShards - 1) / fec.dataShards)
@@ -94,57 +105,76 @@ func (a *sendControl) limit() rate.Limit {
 // pacing, allow up to one RTT of paced data on a busy path.
 // Prefer the shortest sample from this interval so transient queueing
 // does not increase the window. The token bucket's burst stays unchanged.
-func (a *sendControl) growWindow(current, acked uint32, rtt int32) uint32 {
+func (a *sendControl) growWindow(current, acked uint32, rtt int32, fast bool) uint32 {
 	target := a.baseWindow
-	step := max(1, target/16)
-	if a.pacer != nil && !a.unlimited && rtt >= 0 {
+	if fast && a.unlimited && a.speed == a.baseRate {
+		// Uncapped sockets can probe one larger window on a busy short
+		// path. Never use an unlimited rate to estimate bytes in flight.
+		target = min(a.maxWindow, 2*target)
+	} else if a.pacer != nil && !a.unlimited && rtt >= 0 {
 		// A short-path rate probe must not also inflate the flight window.
 		flight := uint64(min(a.speed, a.baseRate)) * uint64(min(rtt, 1000)) / (1000 * a.wireBytes)
 		target = min(a.maxWindow, max(target, uint32(flight)))
-		if current >= a.baseWindow && target > current {
-			if acked < (current+1)/2 {
-				return current
-			}
-			if a.speed >= a.baseRate {
-				step = current
-			}
-		}
 	} else if rtt < 0 && current >= target {
 		return current
+	}
+	step := max(1, a.baseWindow/16)
+	if current >= a.baseWindow && target > current {
+		if acked < (current+1)/2 {
+			return current
+		}
+		step = current
+	} else if acked >= current {
+		step = max(step, current)
 	}
 	return min(target, current+step)
 }
 
-// Sample on the existing KCP update clock. Busy low-delay paths can
-// probe sooner, but losses and recovery still use the normal cooldown.
+// Sample on the existing KCP update clock. Busy paths can probe sooner,
+// but losses and recovery still use the normal cooldown.
 func (s *UDPSession) adjustSend(now time.Time) {
 	a, k := s.adaptive, s.kcp
 	if a == nil {
 		return
 	}
-	loss := a.queueDrop || k.retransmits != a.retransmits
+	retries := k.retransmits - a.retransmits
+	loss := a.queueDrop || retries != 0
 	acked := k.snd_una - a.una
 	rtt := k.minRTT
-	// Require two clean windows and an RTT shorter than one buffer's
-	// initial pacing time. Never increase the token bucket burst.
-	fast := a.pacer != nil && a.probeLimit > 0 && rtt >= 0 && rtt <= 8 &&
+	// Short paths need two clean windows to probe. On longer paths a
+	// full window of ACKs can advance the paced flight estimate sooner.
+	fast := a.pacer != nil && rtt >= 0 && rtt <= 8 &&
 		uint64(acked) >= 2*uint64(k.snd_wnd) && k.snd_wnd >= a.baseWindow
-	earlyProbe := fast && !loss && !a.backedOff && a.speed >= a.baseRate && a.speed < a.probeLimit
+	window := k.snd_wnd
+	if !loss && acked > 0 && a.maxWindow > 0 {
+		window = a.growWindow(k.snd_wnd, acked, rtt, fast)
+	}
+	busy := acked >= k.snd_wnd
+	probeRate := fast && a.speed < a.probeLimit
+	probeWindow := busy && window > k.snd_wnd && (rtt > 8 || fast && a.unlimited)
+	earlyProbe := !loss && !a.hadLoss && a.speed >= a.baseRate && k.snd_wnd >= a.baseWindow &&
+		(probeRate || probeWindow)
 	if !earlyProbe && now.Before(a.next) {
 		return
 	}
 	a.next = now.Add(min(time.Second, max(100*time.Millisecond, 2*time.Duration(k.rx_srtt)*time.Millisecond)))
-	a.backedOff = loss
+	a.hadLoss = loss
 	k.minRTT = -1
+	ackRetries := k.ackRetries - a.ackRetries
+	// A few ACK-driven retries on a moving stream need not indicate a
+	// full queue. Hold both limits and suppress probes for this interval.
+	// A timeout, a local drop or stalled ACKs always warrants backoff.
+	hold := !a.queueDrop && retries > 0 && retries == ackRetries && retries <= uint64(acked)/32
+	a.ackRetries = k.ackRetries
 	a.queueDrop, a.retransmits, a.una = false, k.retransmits, k.snd_una
-	if !loss && acked == 0 {
+	if hold || (!loss && acked == 0) {
 		return
 	}
 	if a.maxWindow > 0 {
 		if loss {
 			k.snd_wnd = max(min(4, a.maxWindow), k.snd_wnd/2)
 		} else {
-			k.snd_wnd = a.growWindow(k.snd_wnd, acked, rtt)
+			k.snd_wnd = window
 		}
 	}
 	if a.pacer != nil {
@@ -153,8 +183,12 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		case loss:
 			a.speed = max(minAutoRate, a.speed/2)
 		case a.speed < a.baseRate:
-			a.speed = min(a.baseRate, a.speed+a.baseRate/16)
-		case fast:
+			step := a.baseRate / 16
+			if busy {
+				step = max(step, a.speed)
+			}
+			a.speed = min(a.baseRate, a.speed+step)
+		case fast && a.probeLimit > 0:
 			a.speed = min(a.probeLimit, 2*a.speed)
 		default:
 			a.speed = a.baseRate
