@@ -34,6 +34,7 @@ func TestUDPEndpoints(t *testing.T) {
 	}{
 		{"adaptive", "{}", nil, "auto_window=true auto_pacing=true"},
 		{"cli-window", "{}", []string{"--sndwnd", "128"}, "initial_sndwnd=128 initial_bytes_per_sec=16777216 auto_window=false auto_pacing=true"},
+		{"explicit-rate", `{"RateLimit":1048576,"SnDwNd":37}`, []string{"--quiet=false"}, "initial_sndwnd=37 initial_bytes_per_sec=1048576 auto_window=false auto_pacing=false"},
 		{"json-rate", `{"ratelimit":0}`, nil, "initial_bytes_per_sec=0 auto_window=true auto_pacing=false"},
 		{"mixed", `{"sndwnd":37}`, []string{"--sndwnd", "51", "--ratelimit", "0"}, "initial_sndwnd=37 initial_bytes_per_sec=0 auto_window=false auto_pacing=false"},
 	} {

@@ -3,6 +3,7 @@ package std
 import (
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -12,6 +13,9 @@ import (
 	kcp "github.com/smithwhere/kcptun/internal/kcp"
 	"github.com/smithwhere/kcptun/internal/tcpraw"
 )
+
+// CLIUsage documents how to pass booleans without terminating flag parsing.
+const CLIUsage = "Flags only. Use --quiet or --quiet=false for boolean options."
 
 // RedirectLog installs the configured destination before validation warnings.
 // Restore the original writer before returning control to the CLI.
@@ -31,7 +35,25 @@ func RedirectLog(path string) (func(), error) {
 // PrepareTransport validates shared settings before either endpoint listens.
 // The caller supplies the tunnel host, without brackets, for TCP prerequisites.
 func (c *BaseConfig) PrepareTransport(host string) (kcp.BlockCrypt, error) {
-	if !c.ApplyMode() && c.Mode != "manual" {
+	if c.Mode == "manual" {
+		// Negative KCP settings leave the value of a fresh session unchanged.
+		// Resolve them here so startup reports the values actually passed to KCP.
+		if c.NoDelay > math.MaxInt32 || c.Resend > math.MaxInt32 || c.NoCongestion > math.MaxInt32 {
+			return nil, fmt.Errorf("manual nodelay, resend and nc must fit a signed 32-bit integer")
+		}
+		requested := c.Interval
+		if requested < 0 {
+			c.Interval = kcp.IKCP_INTERVAL
+		} else {
+			c.Interval = kcp.ClampInterval(requested)
+		}
+		if requested != c.Interval {
+			log.Printf("manual interval requested=%d effective=%d ms", requested, c.Interval)
+		}
+		c.NoDelay = max(0, c.NoDelay)
+		c.Resend = max(0, c.Resend)
+		c.NoCongestion = max(0, c.NoCongestion)
+	} else if !c.ApplyMode() {
 		return nil, fmt.Errorf("unknown mode %q (normal, fast, fast2, fast3 or manual)", c.Mode)
 	}
 	if c.RateLimit < 0 {

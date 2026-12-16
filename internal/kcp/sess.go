@@ -165,7 +165,7 @@ type (
 		platform platform
 
 		// rate limiter (bytes per second)
-		rateLimiter atomic.Value
+		rateLimiter atomic.Pointer[sendPacer]
 		adaptive    *sendControl
 
 		mu sync.Mutex
@@ -614,7 +614,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 	if s.adaptive != nil {
 		s.adaptive.pacer = nil
 	}
-	s.rateLimiter.Store(limiter)
+	s.rateLimiter.Store(&sendPacer{Limiter: limiter})
 	s.mu.Unlock()
 }
 
@@ -739,7 +739,7 @@ func (s *UDPSession) postProcess() {
 // check. Bound every batch by both the platform and pacing limits.
 func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 	for len(queue) > 0 && !s.stopTx.Load() && s.socketWriteError.Load() == nil {
-		limiter, _ := s.rateLimiter.Load().(*rate.Limiter)
+		limiter := s.rateLimiter.Load()
 		count := min(len(queue), maxBatchSize)
 		paced := limiter != nil && limiter.Limit() != rate.Inf
 		if paced {
@@ -754,10 +754,18 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 		for i := range batch {
 			bytesToSend += len(batch[i].Buffers[0])
 		}
-		if paced && !s.waitForPacing(limiter, bytesToSend) {
+		if paced && !s.waitForPacing(limiter.Limiter, limiter.cost(bytesToSend)) {
 			return
 		}
 		s.tx(batch)
+		if paced && limiter.minCharge != 0 {
+			// Late timer wakeups must not give the next tiny-socket datagram
+			// a head start. Only the post-processing worker consumes tokens.
+			now := time.Now()
+			if credit := int(limiter.TokensAt(now)); credit > 0 {
+				limiter.AllowN(now, credit)
+			}
+		}
 		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
 		queue = queue[len(batch):]
 	}

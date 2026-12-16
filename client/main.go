@@ -70,6 +70,8 @@ func main() {
 	myApp.Name = "kcptun"
 	myApp.Usage = "client(with SMUX)"
 	myApp.Version = VERSION
+	myApp.UsageText = "kcptun [options]"
+	myApp.Description = std.CLIUsage
 	myApp.Flags = []cli.Flag{
 		cli.StringFlag{
 			Name:  "localaddr,l",
@@ -248,7 +250,11 @@ func main() {
 			Usage: "start profiling server on 127.0.0.1:6060",
 		},
 	}
-	myApp.Action = func(c *cli.Context) error {
+	myApp.Action = func(c *cli.Context) (err error) {
+		if c.NArg() != 0 {
+			// An unparsed tail may contain credentials.
+			return fmt.Errorf("unexpected positional argument. %s", std.CLIUsage)
+		}
 		config := Config{}
 		config.LocalAddr = c.String("localaddr")
 		config.RemoteAddr = c.String("remoteaddr")
@@ -294,6 +300,18 @@ func main() {
 			checkError(err)
 		}
 
+		restoreLog, err := std.RedirectLog(config.Log)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			// The outer CLI error handler runs after the log is restored.
+			if err != nil && config.Log != "" {
+				log.Printf("%+v", err)
+			}
+			restoreLog()
+		}()
+
 		if config.Conn <= 0 || config.Conn > 65535 {
 			log.Fatal("conn must be between 1 and 65535")
 		}
@@ -313,9 +331,6 @@ func main() {
 		checkError(std.ValidateFECParams(config.DataShard, config.ParityShard))
 		_, err = std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
 		checkError(err)
-		restoreLog, err := std.RedirectLog(config.Log)
-		checkError(err)
-		defer restoreLog()
 		block, err := config.PrepareTransport(mp.Host)
 		checkError(err)
 

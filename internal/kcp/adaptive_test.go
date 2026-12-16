@@ -16,7 +16,7 @@ func TestAdaptiveFeedbackAndRecovery(t *testing.T) {
 	if w != 32 || r != 16<<20 || s.kcp.rcv_wnd != 512 {
 		t.Fatalf("unexpected initial settings: %d, %d", w, r)
 	}
-	p := s.rateLimiter.Load().(*rate.Limiter)
+	p := s.rateLimiter.Load()
 	if p.Burst() < mtuLimit || p.Burst() >= maxBatchSize*mtuLimit {
 		t.Fatalf("unexpected burst %d", p.Burst())
 	}
@@ -57,7 +57,7 @@ func TestAdaptiveBoundsAndOverrides(t *testing.T) {
 		s.SetWindowSize(777, 800)
 		s.SetRateLimit(123456)
 		s.EnableAdaptiveSend(128<<10, 1350, tc.win, tc.pace)
-		p := s.rateLimiter.Load().(*rate.Limiter)
+		p := s.rateLimiter.Load()
 		for i := 1; i < 20; i++ {
 			s.enqueuePostProcessing(sendRequest{buffer: defaultBufferPool.Get()})
 			s.adjustSend(time.Now().Add(time.Duration(i) * time.Second))
@@ -76,14 +76,14 @@ func TestAdaptiveLargeSocketAndExplicitDisable(t *testing.T) {
 	s.SetRateLimit(0)
 	s.SetWindowSize(128, 512)
 	w, r := s.EnableAdaptiveSend(math.MaxInt32, 50, true, true)
-	if w != 128 || r != 0 || s.rateLimiter.Load().(*rate.Limiter).Limit() != rate.Inf {
+	if w != 128 || r != 0 || s.rateLimiter.Load().Limit() != rate.Inf {
 		t.Fatal("unexpected restriction on a healthy large socket")
 	}
 	s.SetRateLimit(0)
 	s.SetWindowSize(13, 42)
 	s.kcp.retransmits++
 	s.adjustSend(time.Now().Add(time.Second))
-	if s.kcp.snd_wnd != 13 || s.kcp.rcv_wnd != 42 || s.rateLimiter.Load().(*rate.Limiter).Limit() != rate.Inf {
+	if s.kcp.snd_wnd != 13 || s.kcp.rcv_wnd != 42 || s.rateLimiter.Load().Limit() != rate.Inf {
 		t.Fatal("later manual overrides were lost")
 	}
 }
@@ -127,7 +127,7 @@ func TestAdaptivePacedFlightWindow(t *testing.T) {
 	s.SetWindowSize(1024, 1024)
 	s.fecEncoder = newFECEncoder(10, 3, 0)
 	s.EnableAdaptiveSend(128<<10, 1350, true, true)
-	p := s.rateLimiter.Load().(*rate.Limiter)
+	p := s.rateLimiter.Load()
 	burst := p.Burst()
 	now := time.Now()
 	tick := func(acked uint32, rtt int32) {
@@ -178,6 +178,107 @@ func TestAdaptiveFlightRequiresBoundedPacing(t *testing.T) {
 		}
 		if s.kcp.snd_wnd != want {
 			t.Errorf("pacing=%t: flight=%d, want %d", rateOn, s.kcp.snd_wnd, want)
+		}
+	}
+}
+
+func TestAdaptiveFastPathRequiresSustainedACKs(t *testing.T) {
+	s := &UDPSession{kcp: NewKCP(1, nil)}
+	s.SetWindowSize(128, 512)
+	w, initial := s.EnableAdaptiveSend(128<<10, 1350, true, true)
+	p := s.rateLimiter.Load()
+	burst := p.Burst()
+	now := time.Now()
+	tick := func(acks uint32, rtt int32) {
+		now = now.Add(time.Second)
+		s.kcp.snd_una += acks
+		s.kcp.update_ack(rtt)
+		s.adjustSend(now)
+	}
+	tick(1, 0)
+	tick(2*w, 40)
+	if p.Limit() != rate.Limit(initial) {
+		t.Fatal("a small request or a long RTT raised the rate")
+	}
+	for range 5 {
+		tick(256, 1)
+	}
+	if p.Limit() != rate.Limit(initial)*4 || p.Burst() != burst {
+		t.Fatalf("unexpected fast path rate %v or burst %d", p.Limit(), p.Burst())
+	}
+	s.kcp.retransmits++
+	tick(256, 1)
+	if p.Limit() != rate.Limit(initial)*2 {
+		t.Fatal("loss did not halve the elevated rate")
+	}
+	tick(0, 0)
+	if p.Limit() != rate.Limit(initial)*2 {
+		t.Fatal("an idle interval changed the rate")
+	}
+}
+func TestAdaptiveTinySocketChargeAndManualOverride(t *testing.T) {
+	for _, budget := range []int{1152, 2*mtuLimit - 1, 2 * mtuLimit, 4 << 10, 128 << 10} {
+		s := &UDPSession{kcp: NewKCP(1, nil)}
+		s.EnableAdaptiveSend(budget, 1350, true, true)
+		p := s.rateLimiter.Load()
+		want := 64
+		if budget < 2*mtuLimit {
+			want = mtuLimit
+			if p.Burst() != mtuLimit {
+				t.Fatalf("burst %d for budget %d", p.Burst(), budget)
+			}
+		}
+		if p.cost(64) != want || p.cost(2000) != 2000 {
+			t.Errorf("wrong charge for budget %d", budget)
+		}
+		s.SetRateLimit(1024)
+		if s.rateLimiter.Load().cost(64) != 64 {
+			t.Fatal("manual rate inherited the automatic charge")
+		}
+	}
+}
+
+func TestAdaptiveProbeEligibilityAndCooldown(t *testing.T) {
+	for _, budget := range []int{32 << 10, 64 << 10, 128 << 10, (1 << 20) - 1} {
+		s := &UDPSession{kcp: NewKCP(1, nil)}
+		s.SetWindowSize(128, 512)
+		w, base := s.EnableAdaptiveSend(budget, 1350, true, true)
+		now := s.adaptive.next.Add(-time.Millisecond)
+		tick := func(n uint32, dt time.Duration) {
+			now = now.Add(dt)
+			s.kcp.snd_una += n
+			s.kcp.update_ack(1)
+			s.adjustSend(now)
+		}
+		p := s.rateLimiter.Load()
+		tick(2*w-1, 0)
+		if p.Limit() != rate.Limit(base) {
+			t.Fatal("probe started without two windows of ACKs")
+		}
+		tick(1, 0)
+		if budget < 64<<10 {
+			if p.Limit() != rate.Limit(base) {
+				t.Fatal("small socket started probing")
+			}
+			continue
+		}
+		if p.Limit() != rate.Limit(base)*2 {
+			t.Fatal("clean short path did not probe early")
+		}
+		tick(2*w, time.Millisecond)
+		s.adaptive.queueDrop = true
+		tick(2*w, 110*time.Millisecond)
+		if p.Limit() != rate.Limit(base)*2 || s.kcp.snd_wnd != w/2 {
+			t.Fatal("queue drop did not halve both limits")
+		}
+		tick(2*w, time.Millisecond)
+		if p.Limit() != rate.Limit(base)*2 || s.kcp.snd_wnd != w/2 {
+			t.Fatal("probe bypassed cooldown")
+		}
+		s.SetRateLimit(321)
+		tick(4*w, time.Second)
+		if s.rateLimiter.Load().Limit() != 321 {
+			t.Fatal("probe replaced a manual rate")
 		}
 	}
 }

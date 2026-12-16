@@ -5,6 +5,14 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_arm64:
+        description: Apple Silicon image for a manual run if the default pool is busy
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
 
 permissions:
   contents: read
@@ -126,7 +134,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-26
+          # Keep the native architecture check on either hosted image.
+          - runner: ${{ inputs.macos_arm64 == 'macos-15' && 'macos-15' || 'macos-26' }}
             arch: arm64
           - runner: macos-15-intel
             arch: amd64

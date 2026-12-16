@@ -63,3 +63,17 @@ func TestQPPPrimeRecommendation(t *testing.T) {
 		}
 	}
 }
+
+func TestManualTuningMatchesKCP(t *testing.T) {
+	for _, tc := range []struct{ requested, effective int }{
+		{-1, 100}, {0, 10}, {1, 10}, {10, 10}, {33, 33}, {5000, 5000}, {5001, 5000},
+	} {
+		cfg := BaseConfig{Mode: "manual", Interval: tc.requested, NoDelay: -1, Resend: -1, NoCongestion: -1, Crypt: "aes", Key: "ephemeral-test-key", MTU: 1350}
+		if _, err := cfg.PrepareTransport(""); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Interval != tc.effective || cfg.NoDelay != 0 || cfg.Resend != 0 || cfg.NoCongestion != 0 {
+			t.Fatalf("interval request %d gave %d, nodelay/resend/nc = %d/%d/%d", tc.requested, cfg.Interval, cfg.NoDelay, cfg.Resend, cfg.NoCongestion)
+		}
+	}
+}

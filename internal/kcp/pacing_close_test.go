@@ -8,14 +8,12 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/time/rate"
 )
 
 func startPacedWait(t *testing.T, s *UDPSession) {
 	t.Helper()
 	s.SetRateLimit(100)
-	lim := s.rateLimiter.Load().(*rate.Limiter)
+	lim := s.rateLimiter.Load()
 	if !lim.AllowN(time.Now(), lim.Burst()) {
 		t.Fatal("could not exhaust the initial burst")
 	}

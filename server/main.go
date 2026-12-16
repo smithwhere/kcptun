@@ -69,6 +69,8 @@ func main() {
 	myApp.Name = "kcptun"
 	myApp.Usage = "server(with SMUX)"
 	myApp.Version = VERSION
+	myApp.UsageText = "kcptun [options]"
+	myApp.Description = std.CLIUsage
 	myApp.Flags = []cli.Flag{
 		cli.StringFlag{
 			Name:  "listen,l",
@@ -233,7 +235,11 @@ func main() {
 			Usage: "config from json file, which will override the command from shell",
 		},
 	}
-	myApp.Action = func(c *cli.Context) error {
+	myApp.Action = func(c *cli.Context) (err error) {
+		if c.NArg() != 0 {
+			// An unparsed tail may contain credentials.
+			return fmt.Errorf("unexpected positional argument. %s", std.CLIUsage)
+		}
 		config := Config{}
 		config.Listen = c.String("listen")
 		config.Target = c.String("target")
@@ -276,12 +282,24 @@ func main() {
 			err := parseJSONConfig(&config, c.String("c"))
 			checkError(err)
 		}
+		restoreLog, err := std.RedirectLog(config.Log)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			// The outer CLI error handler runs after the log is restored.
+			if err != nil && config.Log != "" {
+				log.Printf("%+v", err)
+			}
+			restoreLog()
+		}()
+
 		checkError(std.ValidateCloseWait(config.CloseWait))
 		checkError(std.ValidateSockBuf(config.SockBuf))
 		checkError(std.ValidateWindows(config.SndWnd, config.RcvWnd))
 		checkError(std.ValidateDSCP(config.DSCP))
 		checkError(std.ValidateFECParams(config.DataShard, config.ParityShard))
-		_, err := std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
+		_, err = std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
 		checkError(err)
 		mp, err := std.ParseMultiPort(config.Listen)
 		if err != nil {
@@ -291,9 +309,6 @@ func main() {
 		if err != nil {
 			return fmt.Errorf("target: %w", err)
 		}
-		restoreLog, err := std.RedirectLog(config.Log)
-		checkError(err)
-		defer restoreLog()
 		block, err := config.PrepareTransport(strings.Trim(mp.Host, "[]"))
 		checkError(err)
 
@@ -420,7 +435,6 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 	for {
 		conn, err := lis.AcceptKCP()
 		if err != nil {
-			log.Printf("%+v", err)
 			// KCP stops its monitor and latches socket read errors. Retrying
 			// AcceptKCP cannot recover this listener, even for a temporary error.
 			return fmt.Errorf("listener %v: %w", lis.Addr(), err)

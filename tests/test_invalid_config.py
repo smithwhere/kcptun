@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -61,6 +62,42 @@ class InvalidConfigTests(unittest.TestCase):
                 else:
                     self.assertIn(parameter.lower(), result.stdout.lower(), result.stdout)
                 self.assertNotIn('listening on:', result.stdout, result.stdout)
+
+    def test_unconsumed_arguments_stop_startup(self):
+        for binary in (args.client, args.server):
+            for extra in (['--quiet', 'false'], ['unexpected'], ['--', 'unexpected']):
+                with self.subTest(binary=binary, extra=extra):
+                    result = subprocess.run(
+                        [str(binary.resolve()), '-l', '127.0.0.1:29900', *extra,
+                         '--ratelimit', '1048576', '--key', 'private-test-value'],
+                        capture_output=True, text=True, timeout=5)
+                    output = result.stdout + result.stderr
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn('positional', output)
+                    self.assertNotIn('private-test-value', output)
+                    self.assertNotIn('listening on:', output)
+
+    def test_bind_failure_in_configured_log(self):
+        for binary, kind in ((args.server, socket.SOCK_DGRAM), (args.client, socket.SOCK_STREAM)):
+            with self.subTest(binary=binary), socket.socket(socket.AF_INET, kind) as bound, \
+                    tempfile.TemporaryDirectory() as d:
+                if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                    bound.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                bound.bind(('127.0.0.1', 0))
+                if kind == socket.SOCK_STREAM:
+                    bound.listen()
+                addr = f'127.0.0.1:{bound.getsockname()[1]}'
+                log = Path(d) / 'service.log'
+                result = subprocess.run(
+                    [str(binary.resolve()), '-l', addr, '--log', str(log), '--quiet=false',
+                     '--key=private-test-value', '--mode=manual', '--interval=1'],
+                    capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                data = log.read_text(encoding='utf-8')
+                self.assertIn(addr, data)
+                self.assertIn('bind', data.lower())
+                self.assertIn('interval', data)
+                self.assertNotIn('private-test-value', data)
 
     def test_endpoint_address_is_not_a_socket_filename(self):
         for binary, field in ((args.client, 'localaddr'), (args.server, 'target')):
@@ -125,6 +162,10 @@ class InvalidConfigTests(unittest.TestCase):
     def test_invalid_config_bytes_fail_before_listening(self):
         for binary in (args.server, args.client):
             for data, reason in ((b'null', 'expected an object'), (b'[]', 'expected an object'),
+                                 (b'{"ratelimit":1048576,"RateLimit":null}', 'duplicate'),
+                                 (b'{"sndwnd":37,"sndwnd":null}', 'duplicate'),
+                                 (b'{"ratelimit":null}', 'ratelimit'),
+                                 (b'{"sndwnd":null}', 'sndwnd'),
                                  (b'{"key":"private\xff"}', 'invalid UTF-8')):
                 with self.subTest(binary=binary, reason=reason), tempfile.TemporaryDirectory() as d:
                     path = Path(d) / 'config.json'

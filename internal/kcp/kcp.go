@@ -1098,6 +1098,11 @@ func (kcp *KCP) SetMtu(mtu int) int {
 	return 0
 }
 
+// ClampInterval returns the update interval KCP uses for nonnegative requests.
+func ClampInterval(interval int) int {
+	return min(5000, max(10, interval))
+}
+
 // NoDelay options
 // fastest: ikcp_nodelay(kcp, 1, 20, 2, 1)
 // nodelay: 0:disable(default), 1:enable
@@ -1114,12 +1119,7 @@ func (kcp *KCP) NoDelay(nodelay, interval, resend, nc int) int {
 		}
 	}
 	if interval >= 0 {
-		if interval > 5000 {
-			interval = 5000
-		} else if interval < 10 {
-			interval = 10
-		}
-		kcp.interval = uint32(interval)
+		kcp.interval = uint32(ClampInterval(interval))
 	}
 	if resend >= 0 {
 		kcp.fastresend = int32(resend)
