@@ -6,20 +6,31 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// Publish the charging policy together with its limiter. Switching a live
+// session to a manual rate must restore exact byte accounting in one step.
+type sendPacer struct {
+	*rate.Limiter
+	minCharge int
+}
+
+func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
+
 // sendControl belongs to one session and is protected by UDPSession.mu.
 // A listener shares its socket with many peers. Never treat socket-wide
 // overflow counts or process-wide SNMP counters as loss for one peer.
 type sendControl struct {
-	next        time.Time
-	una         uint32
-	retransmits uint64
-	queueDrop   bool
-	maxWindow   uint32        // role limit, zero for a fixed send window
-	baseWindow  uint32        // socket-sized starting window
-	wireBytes   uint64        // full MTU plus the average cost of parity
-	pacer       *rate.Limiter // nil when the user selected a rate (including zero)
-	speed, peak uint32
-	unlimited   bool
+	next            time.Time
+	una             uint32
+	retransmits     uint64
+	queueDrop       bool
+	maxWindow       uint32        // role limit, zero for a fixed send window
+	baseWindow      uint32        // socket-sized starting window
+	wireBytes       uint64        // full MTU plus the average cost of parity
+	pacer           *rate.Limiter // nil when the user selected a rate (including zero)
+	speed, baseRate uint32
+	probeLimit      uint32 // zero for sockets outside the bounded probe range
+	unlimited       bool
+	backedOff       bool
 }
 
 const minAutoRate = 1 << 20
@@ -51,11 +62,20 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 		// socket of at least 1 MiB keeps its uncapped fast path. Use a
 		// finite starting point if that connection needs to back off.
 		a.unlimited = budget >= 1<<20
-		a.peak = uint32(max(minAutoRate, min(budget, 1<<23)*128))
-		a.speed = a.peak
+		a.baseRate = uint32(max(minAutoRate, min(budget, 1<<23)*128))
+		a.speed = a.baseRate
+		if budget >= 64<<10 && !a.unlimited {
+			a.probeLimit = 4 * a.baseRate
+		}
 		packets := min(maxBatchSize, max(1, budget/(6*mtuLimit)))
 		a.pacer = rate.NewLimiter(a.limit(), packets*mtuLimit)
-		s.rateLimiter.Store(a.pacer)
+		p := &sendPacer{Limiter: a.pacer}
+		if budget < 2*mtuLimit {
+			// Two small datagrams can fill a one-packet receive queue even
+			// if their combined payload fits. Give each its own pacing slot.
+			p.minCharge = mtuLimit
+		}
+		s.rateLimiter.Store(p)
 		if !a.unlimited {
 			return k.snd_wnd, a.speed
 		}
@@ -64,7 +84,7 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 }
 
 func (a *sendControl) limit() rate.Limit {
-	if a.unlimited && a.speed == a.peak {
+	if a.unlimited && a.speed == a.baseRate {
 		return rate.Inf
 	}
 	return rate.Limit(a.speed)
@@ -78,13 +98,14 @@ func (a *sendControl) growWindow(current, acked uint32, rtt int32) uint32 {
 	target := a.baseWindow
 	step := max(1, target/16)
 	if a.pacer != nil && !a.unlimited && rtt >= 0 {
-		flight := uint64(a.speed) * uint64(min(rtt, 1000)) / (1000 * a.wireBytes)
+		// A short-path rate probe must not also inflate the flight window.
+		flight := uint64(min(a.speed, a.baseRate)) * uint64(min(rtt, 1000)) / (1000 * a.wireBytes)
 		target = min(a.maxWindow, max(target, uint32(flight)))
 		if current >= a.baseWindow && target > current {
 			if acked < (current+1)/2 {
 				return current
 			}
-			if a.speed == a.peak {
+			if a.speed >= a.baseRate {
 				step = current
 			}
 		}
@@ -94,18 +115,26 @@ func (a *sendControl) growWindow(current, acked uint32, rtt int32) uint32 {
 	return min(target, current+step)
 }
 
-// Sample on the existing KCP update clock, at most once per two RTTs
-// (100 ms to 1 s). Cut once per lossy interval. Only ACK progress permits
-// recovery, so an idle socket never earns a larger send window.
+// Sample on the existing KCP update clock. Busy low-delay paths can
+// probe sooner, but losses and recovery still use the normal cooldown.
 func (s *UDPSession) adjustSend(now time.Time) {
 	a, k := s.adaptive, s.kcp
-	if a == nil || now.Before(a.next) {
+	if a == nil {
 		return
 	}
-	a.next = now.Add(min(time.Second, max(100*time.Millisecond, 2*time.Duration(k.rx_srtt)*time.Millisecond)))
 	loss := a.queueDrop || k.retransmits != a.retransmits
 	acked := k.snd_una - a.una
 	rtt := k.minRTT
+	// Require two clean windows and an RTT shorter than one buffer's
+	// initial pacing time. Never increase the token bucket burst.
+	fast := a.pacer != nil && a.probeLimit > 0 && rtt >= 0 && rtt <= 8 &&
+		uint64(acked) >= 2*uint64(k.snd_wnd) && k.snd_wnd >= a.baseWindow
+	earlyProbe := fast && !loss && !a.backedOff && a.speed >= a.baseRate && a.speed < a.probeLimit
+	if !earlyProbe && now.Before(a.next) {
+		return
+	}
+	a.next = now.Add(min(time.Second, max(100*time.Millisecond, 2*time.Duration(k.rx_srtt)*time.Millisecond)))
+	a.backedOff = loss
 	k.minRTT = -1
 	a.queueDrop, a.retransmits, a.una = false, k.retransmits, k.snd_una
 	if !loss && acked == 0 {
@@ -120,10 +149,15 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	}
 	if a.pacer != nil {
 		prev := a.speed
-		if loss {
+		switch {
+		case loss:
 			a.speed = max(minAutoRate, a.speed/2)
-		} else {
-			a.speed = min(a.peak, a.speed+a.peak/16)
+		case a.speed < a.baseRate:
+			a.speed = min(a.baseRate, a.speed+a.baseRate/16)
+		case fast:
+			a.speed = min(a.probeLimit, 2*a.speed)
+		default:
+			a.speed = a.baseRate
 		}
 		if prev != a.speed {
 			// Keep existing credit and outstanding reservations.

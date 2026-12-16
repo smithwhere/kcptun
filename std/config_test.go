@@ -248,3 +248,47 @@ func TestValidateCloseWaitBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestStartupConfigAmbiguousFields(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	for _, input := range []string{
+		`{"ratelimit":1048576,"ratelimit":null}`,
+		`{"RateLimit":123,"RATELIMIT":0}`,
+		`{"sndwnd":37,"SndWnd":null}`,
+		`{"sndwnd":37,"\u0073ndwnd":44}`,
+		`{"sndwnd":37,"\u017fndwnd":44}`,
+		`{"key":"private","KEY":"secret"}`,
+		`{"ratelimit":null}`, `{"sndwnd":null}`,
+	} {
+		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg BaseConfig
+		err := ParseStartupConfig(&cfg, path)
+		if err == nil || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("ambiguous config was accepted or disclosed a value: %v", err)
+		}
+	}
+}
+
+func TestStartupConfigSendOverrides(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	for _, tc := range []struct {
+		input     string
+		pre, want BaseConfig
+	}{
+		{`{}`, BaseConfig{SndWnd: 128}, BaseConfig{SndWnd: 128}},
+		{`{"SnDwNd":128}`, BaseConfig{SndWnd: 128}, BaseConfig{SndWnd: 128, ManualWindow: true}},
+		{`{"rateLimit":0}`, BaseConfig{ManualWindow: true, RateLimit: 42}, BaseConfig{ManualRate: true, ManualWindow: true}},
+		{`{"sndwnd":0}`, BaseConfig{ManualRate: true, RateLimit: 37}, BaseConfig{ManualRate: true, ManualWindow: true, RateLimit: 37}},
+		{`{"sndwnd":37,"ratelimit":1048576}`, BaseConfig{}, BaseConfig{SndWnd: 37, RateLimit: 1048576, ManualWindow: true, ManualRate: true}},
+	} {
+		if err := os.WriteFile(path, []byte(tc.input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := tc.pre
+		if err := ParseStartupConfig(&cfg, path); err != nil || cfg != tc.want {
+			t.Errorf("%s: %+v, %v", tc.input, cfg, err)
+		}
+	}
+}

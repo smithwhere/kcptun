@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -102,19 +103,50 @@ func (c *BaseConfig) ApplyMode() bool {
 	return false
 }
 
-// The strict decoder overlays a config that already contains CLI defaults.
-// Inspect presence separately so that a value equal to a default still counts.
-func (c *BaseConfig) recordSendOptions(data []byte) error {
-	var fields struct {
-		Window *int   `json:"sndwnd"`
-		Rate   *int64 `json:"ratelimit"`
+// Decode into the typed configuration first so unknown names and type errors
+// retain their usual diagnostics. A successful strict decode bounds the list
+// of distinct names. Use the same case folding as encoding/json, including
+// escaped names and Unicode equivalents, without exposing any values.
+func startupFields(data []byte) (window, rate bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if _, err = dec.Token(); err != nil { // opening brace
+		return false, false, err
 	}
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
+	var seen []string
+	var value json.RawMessage
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return false, false, err
+		}
+		name := token.(string) // already decoded as a JSON object
+		for _, prev := range seen {
+			if strings.EqualFold(prev, name) {
+				return false, false, fmt.Errorf("duplicate JSON field %q", name)
+			}
+		}
+		seen = append(seen, name)
+		if err := dec.Decode(&value); err != nil {
+			return false, false, err
+		}
+		switch {
+		case strings.EqualFold(name, "sndwnd"):
+			window = true
+		case strings.EqualFold(name, "ratelimit"):
+			rate = true
+		default:
+			continue
+		}
+		if bytes.Equal(value, []byte("null")) {
+			return false, false, fmt.Errorf("JSON field %q cannot be null, omit it for automatic control", name)
+		}
 	}
-	c.ManualWindow = c.ManualWindow || fields.Window != nil
-	c.ManualRate = c.ManualRate || fields.Rate != nil
-	return nil
+	return window, rate, nil
+}
+
+func (c *BaseConfig) recordSendOptions(window, rate bool) {
+	c.ManualWindow = c.ManualWindow || window
+	c.ManualRate = c.ManualRate || rate
 }
 
 // Check the decoder's raw value before encoding/json can silently replace
@@ -137,8 +169,12 @@ func (c configObject) UnmarshalJSON(data []byte) error {
 		if err := decoder.Decode(c.dst); err != nil {
 			return err
 		}
-		if target, ok := c.dst.(interface{ recordSendOptions([]byte) error }); ok {
-			return target.recordSendOptions(data)
+		window, rate, err := startupFields(data)
+		if err != nil {
+			return err
+		}
+		if target, ok := c.dst.(interface{ recordSendOptions(bool, bool) }); ok {
+			target.recordSendOptions(window, rate)
 		}
 		return nil
 	}

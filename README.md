@@ -1,22 +1,17 @@
 # <img src="assets/logo.png" alt="kcptun" height="54px" /> 
 
-> ⚠️ **Project Status Notice**
+> **Project status / 项目状态**
 >
-> This project is archived and no longer maintained.  
-> Upstream does not provide binaries.  
-> 本仓库（fork）会在 GitHub Releases 提供自动构建二进制。  
+> The upstream [xtaci/kcptun](https://github.com/xtaci/kcptun) project is archived.
+> This independently maintained fork publishes its own [releases][14] and [CI results][4].
+> 本仓库由 smithwhere 独立维护。上游已归档，本仓库的构建、测试和发布记录见上方链接。
 > This repository is for research and reference purposes only.
 
-[![Powered][17]][18] [![MIT licensed][11]][12] [![Build Status][3]][4] [![Go Report Card][5]][6]
+[![Powered][17]][18] [![MIT licensed][11]][12] [![Build Status][3]][4] [![Release][13]][14]
 
-
-[1]: https://img.shields.io/docker/pulls/xtaci/kcptun
-[2]: https://hub.docker.com/r/xtaci/kcptun
 [3]: https://github.com/smithwhere/kcptun/actions/workflows/ci.yml/badge.svg?branch=master
 [4]: https://github.com/smithwhere/kcptun/actions/workflows/ci.yml
-[5]: https://goreportcard.com/badge/github.com/xtaci/kcptun
-[6]: https://goreportcard.com/report/github.com/xtaci/kcptun
-[11]: https://img.shields.io/github/license/xtaci/kcptun
+[11]: https://img.shields.io/github/license/smithwhere/kcptun
 [12]: LICENSE.md
 [13]: https://img.shields.io/github/v/release/smithwhere/kcptun?color=orange
 [14]: https://github.com/smithwhere/kcptun/releases/latest
@@ -32,7 +27,7 @@
 
 1. Technical Purpose: This software is a general-purpose network transport accelerator based on the KCP protocol. It is designed solely for academic research, network performance testing, and legal optimization of data transmission in high-latency environments.
 
-2. Official Channel: The developer maintains only one official website: github.com/xtaci/kcptun. Any other websites, mirrors, or repackaged versions are NOT endorsed by the developer.
+2. Upstream official channel: The upstream developer maintains only one official website: github.com/xtaci/kcptun. Any other websites, mirrors, or repackaged versions are NOT endorsed by the developer.
 
 3. User Responsibility: Users are strictly required to comply with all local laws and regulations. You must NOT use this tool to establish illegal network channels, circumvent national regulatory systems, or engage in any activities that violate the laws of the People's Republic of China or your own jurisdiction.
 
@@ -250,10 +245,13 @@ NAME:
    kcptun - client(with SMUX)
 
 USAGE:
-   client_freebsd_amd64 [global options] command [command options] [arguments...]
+   kcptun [options]
 
 VERSION:
-   20251124
+   SELFBUILD
+
+DESCRIPTION:
+   Flags only. Use --quiet or --quiet=false for boolean options.
 
 COMMANDS:
    help, h  Shows a list of commands or help for one command
@@ -299,10 +297,13 @@ NAME:
    kcptun - server(with SMUX)
 
 USAGE:
-   server_freebsd_amd64 [global options] command [command options] [arguments...]
+   kcptun [options]
 
 VERSION:
-   20251124
+   SELFBUILD
+
+DESCRIPTION:
+   Flags only. Use --quiet or --quiet=false for boolean options.
 
 COMMANDS:
    help, h  Shows a list of commands or help for one command
@@ -380,12 +381,25 @@ does not require these commands or capabilities.
 
 Use `host:port` or `[IPv6]:port` for a TCP target or local listener. Use
 `./name` to disambiguate a Unix socket whose filename looks like an address.
-Unknown JSON fields, encryption methods and mode names are rejected.
-`manual` keeps explicit tuning values. The existing wire format uses the
+Startup rejects unknown or duplicate JSON fields, including case variants.
+Omit `sndwnd` and `ratelimit` for automatic control. Neither accepts JSON
+`null`. Explicit zero values retain their documented meaning.
+Use `--quiet` or `--quiet=false`. Standalone arguments such as the second
+word of `--quiet false` stop startup so later options cannot be ignored.
+
+In `manual` mode, KCP clamps a nonnegative `interval` to 10–5000 ms.
+A negative interval keeps the 100 ms KCP default. The startup log shows
+any interval adjustment and the effective tuning values. Negative `nodelay`,
+`resend` and `nc` keep their initial value of zero.
+
+The existing wire format uses the
 historical PBKDF2 parameters. Go's strict FIPS-only policy rejects them.
 Startup returns a configuration error without changing the key derivation.
 
 ### Rate Limit and Pacing
+
+Automatic UDP sending was added after [v20261213](https://github.com/smithwhere/kcptun/releases/tag/v20261213).
+Check the binary's `--help` for “adaptive UDP pacing” before relying on it.
 
 UDP sessions automatically adjust their send window and pacing when
 `sndwnd` and `ratelimit` are omitted. Each session starts from the smaller
@@ -412,6 +426,13 @@ rate and the shortest recent ACK delay (up to 1 s), allowing for FEC parity.
 Growth requires ACK progress covering at least half the current window,
 stays within the role's default window, and leaves the burst size unchanged.
 
+On short paths, sockets with a budget of at least 64 KiB and less than
+1 MiB can probe a faster rate on the existing KCP update clock. A clean
+sample must cover two full windows and have a minimum RTT of 8 ms or less.
+Each successful probe can double the rate up to four times its starting
+value. A probe raises neither the burst size nor the rate used to estimate
+the flight window. Manual rates remain fixed.
+
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. On loss it halves
 the automatic window and pacing rate once per interval. An unlimited session
@@ -427,8 +448,11 @@ Smaller bursts can cost throughput, especially on high-delay links. Pacing
 cannot guarantee lossless UDP delivery. The receive window, KCP wire format,
 peer configuration and tcpraw behavior are unchanged.
 
-The limiter charges the actual bytes of each outgoing datagram, including
-FEC parity and duplicate packets. Large groups are sent in order in batches
+Explicit rates charge the actual bytes of each outgoing datagram, including
+FEC parity and duplicate packets. Automatic pacing does the same except
+when the socket budget is below 3,000 bytes. These tiny sockets reserve
+a full 1,500-byte pacing slot even for short packets, so multiple small
+packets cannot spend one slot together. Large groups are sent in order in batches
 of up to 64 datagrams (at most 96,000 bytes). A datagram always stays intact.
 
 Closing a session cancels a pending rate-limit wait. The sender discards the
@@ -445,7 +469,10 @@ To build and exercise both endpoints on loopback, run
 `go test -mod=vendor -count=1 -tags=integration ./tests`. The CI jobs run the
 native binaries on Linux, both Intel and Apple Silicon macOS, and an amd64
 FreeBSD VM. The BSD tests also compare the buffer budget against the kernel's
-socket options.
+socket options. If GitHub cannot assign a macOS 26 runner, manually
+dispatch **Source and Runtime Checks** with the `macos-15` Apple Silicon
+image on the same revision. Both images must report `darwin/arm64` and
+pass the same tests. A queued or cancelled job provides no test result.
 
 ### Forward Error Correction
 

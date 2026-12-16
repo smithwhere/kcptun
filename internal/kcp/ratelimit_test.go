@@ -41,7 +41,7 @@ func TestRateLimitRefusalStopsQueue(t *testing.T) {
 	s := &UDPSession{conn: out, kcp: NewKCP(1, nil), chSocketWriteError: make(chan struct{})}
 	// The first batch exceeds this artificial burst by one byte. The last
 	// packet would fit on its own, but must not bypass the refused batch.
-	s.rateLimiter.Store(rate.NewLimiter(1<<20, maxBatchSize-1))
+	s.rateLimiter.Store(&sendPacer{Limiter: rate.NewLimiter(1<<20, maxBatchSize-1)})
 	queue := make([]ipv4.Message, maxBatchSize+1)
 	for i := range queue {
 		queue[i].Buffers = [][]byte{{byte(i)}}
