@@ -221,6 +221,7 @@ func (h *segmentHeap) Push(x any) {
 func (h *segmentHeap) Pop() any {
 	n := len(h.segments)
 	x := h.segments[n-1]
+	h.segments[n-1] = segment{}
 	h.segments = h.segments[0 : n-1]
 	delete(h.marks, x.sn)
 	return x
@@ -377,18 +378,7 @@ func (kcp *KCP) Recv(buffer []byte) (n int) {
 		}
 	}
 
-	// move available data from rcv_buf -> rcv_queue
-	for kcp.rcv_buf.Len() > 0 {
-		seg := heap.Pop(kcp.rcv_buf).(segment)
-		if seg.sn == kcp.rcv_nxt && kcp.rcv_queue.Len() < int(kcp.rcv_wnd) {
-			kcp.rcv_queue.Push(seg)
-			kcp.rcv_nxt++
-		} else {
-			// push back segment
-			heap.Push(kcp.rcv_buf, seg)
-			break
-		}
-	}
+	kcp.drainReceiveBuffer()
 
 	// fast recover
 	if kcp.rcv_queue.Len() < int(kcp.rcv_wnd) && fast_recover {
@@ -562,7 +552,19 @@ func (kcp *KCP) ack_push(sn, ts uint32) {
 	kcp.acklist = append(kcp.acklist, ackItem{sn, ts})
 }
 
-// returns true if data has repeated
+// Move only the contiguous prefix that fits. Peeking avoids repeatedly
+// popping and reinserting the same segment behind a gap or a full window.
+func (kcp *KCP) drainReceiveBuffer() {
+	for kcp.rcv_buf.Len() > 0 && kcp.rcv_queue.Len() < int(kcp.rcv_wnd) {
+		if kcp.rcv_buf.segments[0].sn != kcp.rcv_nxt {
+			break
+		}
+		kcp.rcv_queue.Push(heap.Pop(kcp.rcv_buf).(segment))
+		kcp.rcv_nxt++
+	}
+}
+
+// parse_data returns true for duplicate or out-of-window data.
 func (kcp *KCP) parse_data(newseg segment) bool {
 	sn := newseg.sn
 	if _itimediff(sn, kcp.rcv_nxt+kcp.rcv_wnd) >= 0 ||
@@ -570,32 +572,21 @@ func (kcp *KCP) parse_data(newseg segment) bool {
 		return true
 	}
 
-	repeat := false
-	if !kcp.rcv_buf.Has(sn) {
-		// replicate the content if it's new
+	repeat := kcp.rcv_buf.Len() != 0 && kcp.rcv_buf.Has(sn)
+	if !repeat {
 		dataCopy := defaultBufferPool.Get()[:len(newseg.data)]
 		copy(dataCopy, newseg.data)
 		newseg.data = dataCopy
 
-		// insert the new segment into rcv_buf
-		heap.Push(kcp.rcv_buf, newseg)
-	} else {
-		repeat = true
-	}
-
-	// move available data from rcv_buf -> rcv_queue
-	for kcp.rcv_buf.Len() > 0 {
-		seg := heap.Pop(kcp.rcv_buf).(segment)
-		if seg.sn == kcp.rcv_nxt && kcp.rcv_queue.Len() < int(kcp.rcv_wnd) {
-			kcp.rcv_queue.Push(seg)
+		// In-order packets need no heap or duplicate index.
+		if sn == kcp.rcv_nxt && kcp.rcv_queue.Len() < int(kcp.rcv_wnd) {
+			kcp.rcv_queue.Push(newseg)
 			kcp.rcv_nxt++
 		} else {
-			// push back segment
-			heap.Push(kcp.rcv_buf, seg)
-			break
+			heap.Push(kcp.rcv_buf, newseg)
 		}
 	}
-
+	kcp.drainReceiveBuffer()
 	return repeat
 }
 
