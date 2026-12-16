@@ -154,9 +154,9 @@ func (k *KCP) initialRTO(flight int) uint32 {
 	// Repair and serialization can overlap. A temporary rate cut must
 	// not remove the repair allowance just as the path starts losing data.
 	deadline := k.rx_rto
-	if a.unlimited && a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
-		grace := min(k.interval, rtt/4, 10)
-		deadline = max(deadline, min(IKCP_RTO_MAX, rtt+k.interval+grace))
+	paired := a.probeLimit > 0 && k.interleavedFEC()
+	if (a.unlimited || paired) && a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
+		deadline = max(deadline, min(IKCP_RTO_MAX, rtt+k.interval+k.repairAllowance()))
 	}
 	if a.limit() == rate.Inf {
 		return deadline
@@ -310,8 +310,8 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 			a.longWindow = uint32(min(1024, uint64(budget)/(2*a.wireBytes)))
 		}
 		if window && !a.unlimited && budget >= 128<<10 {
-			// Paced sockets can drain several times per round trip. Allow
-			// one extra client window within the measured flight estimate.
+			// Start with one extra client window. A busy duplex flight
+			// can probe further within the measured pacing budget.
 			a.longWindow = 256
 		}
 		if window && a.probeLimit > 0 && s.l != nil {
@@ -342,19 +342,33 @@ func (a *sendControl) pacedFlight(rtt int32) uint32 {
 	return uint32(rate * uint64(min(rtt, 1000)) / (1000 * a.wireBytes))
 }
 
+// Use the same ceiling for checking an early probe and applying growth.
+// A busy paced client can take one extra step after reaching 256 packets
+// if the peer is also interleaving and delivery is clean. Recheck the
+// evidence every sample, without changing the rate or burst bucket.
+func (a *sendControl) longLimit(k *KCP) uint32 {
+	limit := a.longWindow
+	if !a.unlimited && limit > a.maxWindow && k.minRTT > 8 {
+		if k.snd_wnd >= limit && k.interleavedFEC() && k.snd_buf.Len() >= int(k.snd_wnd/2) &&
+			k.rx_srtt <= k.minRTT+k.minRTT/4 && k.retransmits == a.retransmits {
+			limit *= 2
+		}
+		limit = min(limit, a.pacedFlight(k.minRTT))
+	}
+	return min(limit, k.rmt_wnd)
+}
+
 // A socket can drain repeatedly before an ACK arrives. With automatic
 // pacing, allow up to one RTT of paced data on a busy path.
 // Prefer the shortest sample from this interval so transient queueing
 // does not increase the window. The token bucket's burst stays unchanged.
-func (a *sendControl) growWindow(current, acked, peer uint32, rtt int32, fast bool) uint32 {
+func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
+	current, rtt := k.snd_wnd, k.minRTT
 	// Beyond the role's normal limit require a full window of progress and
 	// peer credit. The KCP sender also applies the live peer window.
 	if a.pacer != nil && a.longWindow > a.maxWindow && a.speed == a.baseRate &&
 		rtt > 8 && current >= a.maxWindow && !a.hadLoss {
-		limit := min(peer, a.longWindow)
-		if !a.unlimited {
-			limit = min(limit, a.pacedFlight(rtt))
-		}
+		limit := a.longLimit(k)
 		if acked >= current && limit > current {
 			return min(2*current, limit)
 		}
@@ -455,7 +469,7 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		uint64(acked) >= 2*uint64(k.snd_wnd) && k.snd_wnd >= a.baseWindow
 	window := k.snd_wnd
 	if !loss && acked > 0 && a.maxWindow > 0 {
-		window = a.growWindow(k.snd_wnd, acked, k.rmt_wnd, rtt, fast)
+		window = a.growWindow(k, acked, fast)
 	}
 	probeRate := fast && a.speed < a.probeLimit
 	probeWindow := busy && window > k.snd_wnd && (rtt > 8 || fast && a.unlimited)

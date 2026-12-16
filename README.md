@@ -435,9 +435,17 @@ rate and the shortest recent ACK delay (up to 1 s), allowing for FEC parity.
 Ordinary growth requires ACK progress covering at least half the current
 window and leaves the burst size unchanged. With a minimum RTT above 8 ms,
 a full window of clean ACKs can advance this estimate early. At 128 KiB
-to below 1 MiB of socket budget, the automatic client can then grow beyond
-128 packets, bounded by the paced flight estimate, peer credit and 256
-packets. Smaller sockets retain their original ceiling.
+to below 1 MiB of socket budget, the automatic client can grow from 128
+to 256 packets, subject to the paced flight estimate and peer credit.
+Smaller sockets retain their original ceiling.
+
+At 256 packets the client can probe one more step, up to 512 packets.
+This requires a full window of ACK progress without retries or local send
+queue drops, at least half a window still in flight, interleaved FEC from
+the peer and a smoothed RTT within 25% of the sample minimum. Each sample
+rechecks these conditions. Peer credit and one paced RTT still cap growth.
+For example, at 128 KiB, 1350-byte MTU, 10+3 FEC and 40 ms minimum RTT,
+the paced limit is 382 packets. The pacing rate and burst stay unchanged.
 
 When both controls are automatic and the socket budget is at least 64 KiB,
 kcptun also checks whether the initial window fits in one batch of ACKs.
@@ -502,11 +510,20 @@ in progress always finishes, even if the cadence changes.
 
 With 10 data and 3 parity shards per group, a run of five losses inside
 a fully interleaved pair costs each group at most three shards. No extra
-parity is sent. The receiver can hold selective ACKs for a repairable
-gap until the next timer flush. When an interleaved gap appears just before
-that flush on a longer path, allow up to 3 ms from the first observation
-for parity to arrive. A repaired gap can be acknowledged immediately.
-Incomplete groups and longer bursts may still need retransmissions.
+parity is sent. If a write ends one data shard short of a pair while
+interleaving is still preferred, send the first repair shard immediately.
+The remaining repair shards can wait up to 5 ms for the last data shard
+so the sender can alternate parity across the two groups. A timer releases
+them even if writes stop. An out-of-band write or close also drains them.
+This can add up to 5 ms before a second repair shard becomes available.
+
+The receiver can hold selective ACKs for a repairable gap until the next
+timer flush. Interleaved traffic normally allows 3 ms from the first gap
+on a longer path. A gap wider than one group's parity budget but within
+two groups' budget can use up to one KCP interval, bounded by a quarter
+of the smoothed RTT and 10 ms. Later packets do not restart this wait.
+Repair releases the cumulative ACK immediately. Incomplete groups and
+longer bursts may still need retransmissions.
 
 KCP timestamps data before UDP pacing. With both controls automatic, a
 finite pacing rate and a smoothed RTT above 8 ms, the first timeout for a
@@ -523,8 +540,10 @@ an interval of at most 100 ms and at least two groups of data in flight,
 the first timeout allows up to one extra interval above the smoothed RTT
 plus one interval. The extra allowance is bounded by a quarter RTT and
 10 ms. A large socket retains this allowance during automatic rate
-backoff. The sender uses the larger of the repair and serialization
-allowances and preserves a longer existing timeout.
+backoff. A paced socket with a budget of 64 KiB to below 1 MiB also
+uses it when the peer is interleaving FEC. The sender uses the larger
+of the repair and serialization allowances and preserves a longer
+existing timeout.
 
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only

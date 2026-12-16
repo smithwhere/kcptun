@@ -781,6 +781,17 @@ func repairGrace(now, start uint32) uint32 {
 	return limit - min(limit, now-start)
 }
 
+// The receiver permits wider gaps only on interleaved FEC traffic
+// with automatic controls and delayed ACKs.
+func (kcp *KCP) interleavedFEC() bool {
+	return kcp.fecAckLimit > 0 && kcp.fecGap > 1
+}
+
+// Bound both ends of an interleaved repair by the same time budget.
+func (kcp *KCP) repairAllowance() uint32 {
+	return min(kcp.interval, uint32(max(0, kcp.rx_srtt))/4, 10)
+}
+
 // flush pending data
 func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	var seg segment
@@ -818,14 +829,24 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 
 	// Only defer selective ACKs for gaps within the FEC repair budget.
 	// A tick just before parity arrives can otherwise cause a fast retry
-	// for a recoverable loss. Cap the extra timer delay at three ms.
+	// for a recoverable loss. Only a burst that needs both interleaved
+	// groups can use the longer allowance, measured from the first gap.
 	gap := kcp.rcv_buf.Len()
+	var missing uint32
+	if gap > 0 {
+		missing = kcp.rcv_buf.segments[0].sn - kcp.rcv_nxt
+	}
 	var grace uint32
 	if kcp.repairPending && flushType == IKCP_FLUSH_FULL {
-		grace = repairGrace(currentMs(), kcp.repairStart)
+		now := currentMs()
+		grace = repairGrace(now, kcp.repairStart)
+		if kcp.interleavedFEC() && missing > kcp.fecGap/2 && missing <= kcp.fecGap {
+			limit := kcp.repairAllowance()
+			grace = max(grace, limit-min(limit, now-kcp.repairStart))
+		}
 	}
 	hold := (flushType != IKCP_FLUSH_FULL || grace > 0) && gap > 0 && gap < kcp.fecAckLimit &&
-		kcp.rcv_buf.segments[0].sn-kcp.rcv_nxt <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+		missing <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
 	if !hold {
 		kcp.repairPending = false
 		for i, ack := range kcp.acklist {
