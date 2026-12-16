@@ -422,3 +422,57 @@ func TestFECBurstPartialRun(t *testing.T) {
 		t.Fatal("temporary pacing lost the FEC allowance or extended a lone packet")
 	}
 }
+
+func TestFECBurstProbeAfterCleanProgress(t *testing.T) {
+	k := NewKCP(1, nil)
+	s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0), chPostProcessing: make(chan sendRequest, 1)}
+	s.SetWindowSize(128, 512)
+	s.SetNoDelay(1, 10, 2, 1)
+	k.ackRetries, k.retransmits = 2, 2
+	k.snd_una = math.MaxUint32 - 30
+	s.EnableAdaptiveSend(4<<20, 1350, true, true)
+	k.rx_srtt, k.rx_rto = 40, 50
+	for range 20 {
+		k.snd_buf.Push(segment{})
+	}
+	a := s.adaptive
+	check := func(want bool) {
+		t.Helper()
+		if err := s.enqueuePostProcessing(sendRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		req := <-s.chPostProcessing
+		if !req.interleave || req.preferPair != want {
+			t.Fatalf("ACK retries=%d retries=%d drop=%v prefer=%v want=%v", k.ackRetries, k.retransmits, a.queueDrop, req.preferPair, want)
+		}
+	}
+	advance := func(n uint32) {
+		k.snd_una += n
+		k.minRTT = 40
+		s.adjustSend(a.next)
+	}
+	check(false)
+	advance(19)
+	check(false)
+	advance(20) // wrap around and re-probe
+	check(true)
+	advance(0)
+	check(false)
+	advance(20)
+	check(true)
+	k.retransmits++
+	k.ackRetries++
+	check(false)
+	advance(64) // a sparse retry can allow growth, but never enables a probe
+	check(false)
+	advance(20)
+	check(true)
+	a.queueDrop = true
+	check(false)
+	advance(20)
+	check(false)
+	advance(20)
+	check(true)
+	k.retransmits++ // timeout without a selective retry
+	check(false)
+}

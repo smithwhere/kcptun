@@ -489,7 +489,10 @@ of a burst, so it waits for a second retry before using arrival cadence
 to decide. It then checks whether queued and recently processed datagrams
 can fill two groups within the 3 ms repair grace. A continuous burst can
 carry one group of credit into the next interval. With spaced writes,
-ordinary single groups release parity sooner.
+ordinary single groups release parity sooner. After a clean feedback
+period with at least two groups of ACK progress, the sender tries pairs
+again. A new retry or local queue drop cancels this probe. Idle periods
+do not start a probe.
 
 Two consecutive ACK-driven retries restore the preference for pairs
 while the run continues in the current feedback period. A run covering

@@ -1000,9 +1000,10 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
 		// One isolated retry can be the first segment of a run split
-		// across ACKs. Keep pairs while a run is taking shape. Only a
-		// confirmed burst can carry the preference into later periods.
-		req.preferPair = s.kcp.ackRetries < 2 || a.retryRun >= 2 || a.burstTicks > 0
+		// across ACKs. A confirmed burst spans feedback periods.
+		// A clean-period probe ends on the first new retry or drop.
+		req.preferPair = s.kcp.ackRetries < 2 || a.retryRun >= 2 || a.burstTicks > 0 ||
+			(a.pairProbe && !a.queueDrop && s.kcp.retransmits == a.retransmits)
 	}
 	select {
 	case s.chPostProcessing <- req:

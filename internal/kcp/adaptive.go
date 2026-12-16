@@ -225,6 +225,7 @@ type sendControl struct {
 	lastRetry       uint32
 	retryRun        int
 	burstTicks      int
+	pairProbe       bool // clean ACK progress after earlier isolated retries
 }
 
 // A run of ACK-driven retries spanning the parity budget suggests burst
@@ -464,6 +465,11 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		return
 	}
 	a.next = now.Add(min(time.Second, max(100*time.Millisecond, 2*time.Duration(k.rx_srtt)*time.Millisecond)))
+	// An old pair of isolated retries should not permanently disable
+	// interleaving. Probe again after two codewords of clean progress.
+	// A hold, an idle period or a local queue drop is not evidence.
+	a.pairProbe = a.dataShards > 0 && acked >= uint32(2*a.dataShards) &&
+		!loss && k.retransmits == a.retransmits && k.rx_srtt > 8
 	a.hadLoss = loss
 	a.retryRun = 0
 	if a.burstTicks > 0 {
