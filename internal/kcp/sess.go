@@ -1139,8 +1139,12 @@ func (s *UDPSession) kcpInput(data []byte) {
 				!s.ackNoDelay && !s.fecDecoder.shouldTune && s.kcp.interval <= IKCP_INTERVAL {
 				s.kcp.fecAckLimit, s.kcp.fecGap = s.fecDecoder.ackGaps(f.seqid(), s.kcp.rcv_wnd)
 			}
+			pending := k.repairPending
 			if ret := s.kcp.Input(data[fecHeaderSizePlus2:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 				kcpInErrors++
+			}
+			if !pending && k.repairPending {
+				s.fecDecoder.gapGroup = f.seqid() / uint32(s.fecDecoder.shardSize)
 			}
 		}
 
@@ -1158,6 +1162,17 @@ func (s *UDPSession) kcpInput(data []byte) {
 			}
 			// recycle the buffer
 			defaultBufferPool.Put(r)
+		}
+
+		// A spaced flow normally waits longer for parity. If the group
+		// is already short even counting every remaining shard, release
+		// selective ACKs after the ordinary reordering grace. A later
+		// shard can still repair the gap before the retry arrives.
+		if k.repairPending && len(k.acklist) > 0 && !k.interleavedFEC() &&
+			k.timeouts.pacing.spacedFEC(k) && s.fecDecoder.shortOfShards(f.seqid()) &&
+			repairGrace(currentMs(), k.repairStart) == 0 {
+			k.repairPending = false
+			k.flush(IKCP_FLUSH_FULL)
 		}
 
 		// On a paced socket or a busy FEC path a full window can arrive just

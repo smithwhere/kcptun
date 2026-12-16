@@ -58,6 +58,76 @@ func TestTimeoutFlightRetirement(t *testing.T) {
 	}
 }
 
+func TestSecondTimeoutProbe(t *testing.T) {
+	// The first response can be lost in the same outage. Do not
+	// release a window of retries when the second probe becomes due.
+	for _, rtt := range []int32{13, 40, 110} {
+		b := timeoutBudget{pacing: &sendControl{dataShards: 10, unlimited: true}}
+		start := uint32(math.MaxUint32 - 10)
+		probe := func(ms uint32) uint32 { return b.delay(start+ms, 128, rtt) }
+		step := uint32(min(48, rtt))
+		if probe(0) != 0 || probe(0) != step || probe(step-1) != 1 ||
+			probe(step) != 0 || probe(step) != step || probe(2*step-1) != 1 {
+			t.Fatalf("unexpected retry schedule at RTT %d", rtt)
+		}
+		for range 4 {
+			if probe(2*step) != 0 {
+				t.Fatal("deferred genuine losses beyond two probe rounds")
+			}
+		}
+		if probe(2*step) != 1 {
+			t.Fatal("released a full batch at the deadline")
+		}
+	}
+	b := timeoutBudget{pacing: &sendControl{dataShards: 10, unlimited: true}}
+	if b.delay(0, 80, 40) != 0 || b.delay(40, 80, 40) != 0 || b.delay(41, 1, 40) != 0 {
+		t.Fatal("held a short tail after the second probe")
+	}
+}
+
+func TestColdDuplexACK(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		flight, budget int
+		want           int
+	}{
+		{"busy", 20, 4096, 1}, {"idle", 19, 4096, 0},
+		{"small", 20, 128, 0}, {"short RTT", 20, 4096, 0},
+		{"manual", 20, 4096, 0}, {"zero RTT", 20, 4096, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sent := 0
+			k := NewKCP(1, func([]byte, int) { sent++ })
+			s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0), fecDecoder: newFECDecoder(10, 3)}
+			s.SetNoDelay(1, 10, 2, 1)
+			s.EnableAdaptiveSend(tc.budget<<10, 1350, true, true)
+			for range tc.flight {
+				k.snd_buf.Push(segment{sn: k.snd_nxt, xmit: 1, resendts: currentMs() + 200})
+				k.snd_nxt++
+			}
+			switch tc.name {
+			case "short RTT":
+				k.update_ack(8)
+			case "zero RTT":
+				k.update_ack(0)
+			case "manual":
+				s.SetRateLimit(0)
+			}
+			p := fecPackets(t, 10, 3)
+			for _, pkt := range p[:7] {
+				s.kcpInput(pkt)
+			}
+			if sent != 0 {
+				t.Fatal("early ACK")
+			}
+			s.kcpInput(p[7])
+			if sent != tc.want {
+				t.Fatalf("got %d ACKs, want %d", sent, tc.want)
+			}
+		})
+	}
+}
+
 func TestTimeoutProbeBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		flight int
@@ -129,6 +199,130 @@ func TestPacedGapWaitsForTick(t *testing.T) {
 	})
 }
 
+// Drive real FEC data and parity through the session. Missing data may
+// still arrive out of order after the receiver released selective ACKs.
+func TestSpacedRecovery(t *testing.T) {
+	for _, tc := range []string{"slow", "fast", "exhausted", "reordered", "other group", "idle"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sent := 0
+				k := NewKCP(1, func([]byte, int) { sent++ })
+				s := &UDPSession{kcp: k, fecDecoder: newFECDecoder(10, 3), fecEncoder: newFECEncoder(10, 3, 0)}
+				s.SetNoDelay(1, 10, 2, 1)
+				s.EnableAdaptiveSend(4<<20, 1350, true, true)
+				k.rx_srtt = 40
+				for range 40 {
+					k.snd_buf.Push(segment{sn: k.snd_nxt, xmit: 1, resendts: currentMs() + 200})
+					k.snd_nxt++
+				}
+				a := s.adaptive
+				a.noteGap(1)
+				a.noteGap(1)
+				p := fecPackets(t, 10, 3)
+				s.kcpInput(p[1])
+				if tc != "fast" && tc != "reordered" {
+					time.Sleep(3 * time.Millisecond)
+				}
+				switch tc {
+				case "exhausted", "reordered", "other group":
+					s.kcpInput(p[4]) // Missing 0, 2, 3. Parity can still cover all three.
+					if sent != 0 || !k.repairPending {
+						t.Fatal("released a repairable gap")
+					}
+					if tc == "other group" {
+						s.fecDecoder.gapGroup++
+					}
+					s.kcpInput(p[6]) // Missing 5 as well.
+					if tc == "exhausted" {
+						if sent != 1 || k.repairPending {
+							t.Fatal("did not release the exhausted group")
+						}
+					} else if sent != 0 || !k.repairPending {
+						t.Fatal("ignored reordering grace or used evidence from another group")
+					}
+					for _, i := range []int{0, 2, 3, 5, 7, 8, 10} {
+						s.kcpInput(p[i])
+					}
+					if k.rcv_nxt != 10 || !s.fecDecoder.shardSet[0].complete {
+						t.Fatal("late data did not permit a parity repair")
+					}
+					return
+				}
+				for _, packet := range p[2:11] {
+					s.kcpInput(packet)
+				}
+				if sent != 1 || k.rcv_nxt != 10 {
+					t.Fatal("repair was not acknowledged")
+				}
+				if tc == "fast" {
+					if a.promptACKs != 0 {
+						t.Fatal("fast repair accelerated ACKs")
+					}
+					return
+				}
+				if a.promptACKs != 10 {
+					t.Fatalf("credit %d, want 10", a.promptACKs)
+				}
+				if tc == "idle" {
+					s.adjustSend(a.next)
+					if a.promptACKs != 0 {
+						t.Fatal("unused credit carried over")
+					}
+					return
+				}
+				for i := range 11 {
+					b := make([]byte, IKCP_OVERHEAD)
+					seg := segment{conv: 1, cmd: IKCP_CMD_PUSH, sn: uint32(10 + i), wnd: 512}
+					seg.encode(b)
+					k.Input(b, IKCP_PACKET_REGULAR, false)
+				}
+				if sent != 11 || a.promptACKs != 0 || len(k.acklist) != 1 {
+					t.Fatalf("sent %d, credit %d, pending %d", sent, a.promptACKs, len(k.acklist))
+				}
+			})
+		})
+	}
+}
+
+func TestCleanACK(t *testing.T) {
+	for _, tc := range []string{"clean", "queue", "gap", "retry", "cut", "loss"} {
+		t.Run(tc, func(t *testing.T) {
+			sent := 0
+			k := NewKCP(1, func([]byte, int) { sent++ })
+			s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0)}
+			s.SetWindowSize(128, 512)
+			s.SetNoDelay(1, 10, 2, 1)
+			s.EnableAdaptiveSend(4<<20, 1350, true, true)
+			k.rx_srtt, k.fecAckLimit = 40, 10
+			for range 80 {
+				k.snd_buf.Push(segment{xmit: 1, resendts: currentMs() + 200})
+			}
+			a := s.adaptive
+			switch tc {
+			case "queue":
+				a.queueDrop = true
+			case "gap":
+				a.noteGap(1)
+			case "retry":
+				k.retransmits++
+			case "cut":
+				a.speed /= 2
+			case "loss":
+				a.hadLoss = true
+			}
+			k.ack_push(0, 1)
+			k.flush(flushEvent)
+			if (sent == 0) != (tc == "clean") {
+				t.Fatal("unexpected batching")
+			}
+			k.flush(IKCP_FLUSH_FULL)
+			if sent != 1 || len(k.acklist) != 0 {
+				t.Fatal("timer did not release ACK")
+			}
+		})
+	}
+}
+
 func TestDenseIsolatedLossAndBurst(t *testing.T) {
 	k := NewKCP(1, func([]byte, int) {})
 	s := &UDPSession{kcp: k, fecEncoder: newFECEncoder(10, 3, 0), fecDecoder: newFECDecoder(10, 3), chPostProcessing: make(chan sendRequest, 1)}
@@ -182,6 +376,8 @@ func TestBusyFECWindowOnInput(t *testing.T) {
 		credit, want uint32
 	}{
 		{"saturated", 96, 512, 384}, {"partial flight", 95, 512, 256},
+		{"ample credit", 96, 1024, 512}, {"partial with credit", 95, 1024, 256},
+		{"credit below double probe", 96, 767, 384}, {"credit at double probe", 96, 768, 512},
 		{"credit", 96, 300, 300}, {"queueing", 96, 512, 256},
 		{"manual", 96, 512, 128}, {"immediate", 96, 512, 128}, {"no progress", 96, 512, 128},
 	} {

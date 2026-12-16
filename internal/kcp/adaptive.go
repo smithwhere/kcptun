@@ -224,6 +224,12 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 			// return path. Send a single probe before draining it.
 			if flight >= 8*b.pacing.dataShards && b.wait > shortWait {
 				b.probes = 1
+				// The probe or its ACK can share the original outage.
+				// On a large socket reserve a second bounded round for
+				// one more probe before draining a whole expired window.
+				if b.pacing.unlimited {
+					b.wait *= 2
+				}
 			}
 		}
 		return 0
@@ -233,6 +239,13 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 		b.wait, b.probes = shortWait, 2
 	}
 	if elapsed < b.wait {
+		if b.probes == 1 && b.pacing.unlimited && b.used == 1 {
+			if elapsed < b.wait/2 {
+				return b.wait/2 - elapsed
+			}
+			b.used++
+			return 0
+		}
 		if b.used >= b.probes {
 			return b.wait - elapsed
 		}
@@ -280,6 +293,7 @@ type sendControl struct {
 	burstTicks      int
 	singleGaps      uint8 // distinct leading one-segment gaps, saturated at three
 	gapTicks        uint8 // expire reverse-path evidence after clean or idle samples
+	promptACKs      int   // in-order ACKs after a slow repair, capped at one codeword
 	pairProbe       bool  // clean ACK progress after earlier isolated retries
 }
 
@@ -328,6 +342,13 @@ func (a *sendControl) preferPair(k *KCP) bool {
 // unprotected. Evidence of a burst in either direction still wins.
 func (a *sendControl) singleGroup() bool {
 	return a.singleGaps >= 3 && a.retryRun < 2 && a.burstTicks == 0
+}
+
+// Incidental flushes on a busy clean flow need not each emit an ACK.
+// Stop batching on queue pressure, retries or the first observed gap.
+func (a *sendControl) coalesceClean(k *KCP) bool {
+	return a.singleGaps == 0 && a.burstTicks == 0 && a.retryRun == 0 &&
+		!a.queueDrop && !a.hadLoss && a.speed == a.baseRate && k.retransmits == a.retransmits
 }
 
 const minAutoRate = 1 << 20
@@ -501,6 +522,11 @@ func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
 			long := rtt > int32(8*k.interval)
 			saturated := rtt > int32(2*k.interval) && k.snd_buf.Len() >= int(current-current/4)
 			if a.earlyPacedProbe(k) || a.uncappedFEC(k) && (long || saturated) && a.cleanFlight(k) && k.rx_srtt <= rtt+rtt/8 {
+				// On the first saturated uncapped probe, allow another
+				// window only if there is room for two triple steps.
+				if saturated && current == a.maxWindow && a.uncappedFEC(k) && limit >= 6*current {
+					return min(4*current, limit)
+				}
 				return min(3*current, limit)
 			}
 			return min(2*current, limit)
@@ -631,6 +657,7 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	a.pairProbe = a.dataShards > 0 && acked >= uint32(2*a.dataShards) &&
 		!loss && k.retransmits == a.retransmits && k.rx_srtt > 8
 	a.hadLoss = loss
+	a.promptACKs = 0
 	a.retryRun = 0
 	if a.gapTicks > 0 {
 		a.gapTicks--

@@ -492,7 +492,10 @@ triple the window when the minimum RTT exceeds eight update intervals and
 at least half the window is still in flight, or exceeds two intervals
 with at least three quarters still in flight. Both cases require clean
 delivery at the original rate and a smoothed RTT within 12.5% of the
-minimum. Peer credit, half the socket budget including average FEC
+minimum. On the first step beyond the normal client window, a sender
+meeting the three-quarter occupancy condition can try four times that
+window if the available ceiling is at least six times the window.
+Peer credit, half the socket budget including average FEC
 overhead, and 1,024 packets still cap the result.
 The feedback rules below decide when to probe, hold or reduce the limits.
 
@@ -560,9 +563,13 @@ budget but within two groups' budget can use up to one KCP interval,
 bounded by a quarter of the smoothed RTT and 10 ms. Later packets do
 not restart this wait. With at least 1 MiB of socket budget and eight
 groups in flight, an intervening write or ACK flush can release the gap
-as soon as the deadline passes. When repeated isolated gaps favor single
-groups, such a busy sender can coalesce up to three in-order ACKs as on
-a small socket. Smaller flights retain their normal timer boundary.
+as soon as the deadline passes. A busy sender can coalesce up to three
+in-order ACKs on incidental flushes when repeated isolated gaps favor
+single groups or when the path is clean and at its original rate.
+Before the first cumulative ACK and RTT sample, an automatic FEC sender
+with at least 1 MiB of socket budget and two groups in flight can already
+return a cumulative ACK every eight in-order segments. This spreads the
+ACKs for the first window across more datagrams.
 Repair releases the cumulative ACK immediately. Incomplete groups and
 longer bursts may still need retransmissions.
 
@@ -575,6 +582,15 @@ segment in non-interleaved traffic can wait for repair up to the same
 bounded interval as a wide interleaved gap. Both changes require delayed
 ACKs, a smoothed RTT above 8 ms, peer credit, the original automatic rate
 and no local queue drop in the sample.
+
+If FEC closes a gap after at least 3 ms on such a flow, the receiver can
+send individual in-order ACKs for up to one data group (at most 16).
+The next feedback sample clears this allowance. This can use more
+datagrams. If the group in which a gap appeared is already missing more
+shards than parity can cover, the receiver can release selective ACKs
+after the initial 3 ms instead of waiting for the extended deadline.
+Reordering can cause a premature retry. The receiver keeps the group
+available for late repair.
 
 KCP timestamps data before UDP pacing. With both controls automatic, a
 finite pacing rate and a smoothed RTT above 8 ms, the first timeout for a
@@ -601,7 +617,10 @@ sender can normally retry two segments immediately. With FEC, a smoothed RTT
 above 8 ms and at least four groups of data in flight, it allows up to
 one smoothed RTT (at most 48 ms) for ACKs before releasing more timeout
 retries in batches. For at least eight groups and a wait above 12 ms,
-only one probe is sent immediately. If fewer than two groups remain,
+only one probe is sent immediately. With at least 1 MiB of socket budget
+the sender then retries one more expired segment after that wait and
+allows a second wait of the same length before draining the batch
+(at most 96 ms in total). If fewer than two groups remain,
 the wait falls to at most 12 ms. The remaining retries are spread across
 up to 32 scheduling slots. A cumulative ACK covering the original flight
 retires its budget even when new data has filled the window. These limits

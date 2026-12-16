@@ -753,10 +753,15 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 
 	// Anchor the wait to the first out-of-order arrival. A later
 	// packet behind the same hole must not restart an expired timer.
+	a := kcp.timeouts.pacing
+	if hadGap && pktType == IKCP_PACKET_FEC && kcp.repairPending && kcp.rcv_buf.Len() == 0 &&
+		!ackNoDelay && a.spacedFEC(kcp) && repairGrace(currentMs(), kcp.repairStart) == 0 {
+		a.promptACKs = min(a.dataShards, 16)
+	}
 	if kcp.rcv_buf.Len() == 0 || kcp.fecGap == 0 || kcp.fecAckLimit == 0 || ackNoDelay {
 		kcp.repairPending = false
 	} else if !hadGap && kcp.rx_srtt > 8 {
-		if a := kcp.timeouts.pacing; a != nil && a.unlimited && pktType == IKCP_PACKET_REGULAR {
+		if a != nil && a.unlimited && pktType == IKCP_PACKET_REGULAR {
 			a.noteGap(kcp.rcv_buf.segments[0].sn - kcp.rcv_nxt)
 		}
 		kcp.repairStart, kcp.repairPending = currentMs(), true
@@ -778,11 +783,23 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		// Use the long-path ACK clock on a small socket only when
 		// both directions are busy. A one-way flow keeps its normal
 		// half-window batch, as does a short path.
-		longPath := kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && n >= 8 &&
+		// Before the first RTT sample, a busy peer can fill its initial
+		// window with only a few cumulative ACKs. A short reverse-path
+		// burst can erase all of them. Use the same eight-ACK cadence.
+		cold := kcp.snd_una == 0 && kcp.rx_srtt == 0 && kcp.minRTT < 0 && a != nil && a.uncappedFEC(kcp) &&
+			kcp.snd_buf.Len() >= 2*a.dataShards && kcp.rcv_buf.Len() == 0
+		longPath := kcp.fecAckLimit > 0 && (kcp.rx_srtt > 8 || cold) && n >= 8 &&
 			(kcp.ackBatch == 0 || kcp.snd_buf.Len() >= kcp.ackBatch)
 		// ACKs also fill outgoing FEC data slots. Release a pair of
 		// in-order ACKs to bring parity forward on a spaced duplex flow.
-		prompt := n >= 2 && kcp.rcv_buf.Len() == 0 && kcp.timeouts.pacing.spacedFEC(kcp)
+		// After a slow repair, accelerate at most one group's worth
+		// of ACKs. Neither the repair itself nor a gap uses credit.
+		spaced := kcp.rcv_buf.Len() == 0 && a.spacedFEC(kcp)
+		prompt := spaced && n >= 2
+		if spaced && !ackNoDelay && !repaired && n == 1 && a.promptACKs > 0 {
+			a.promptACKs--
+			prompt = true
+		}
 		if ackNoDelay || repaired || longPath || prompt || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
 			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
@@ -882,7 +899,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	if flushType == flushEvent && gap == 0 && kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && len(kcp.acklist) < 4 {
 		batch := kcp.ackBatch
 		hold = (batch > 0 && kcp.snd_buf.Len() >= batch && len(kcp.acklist) < batch) ||
-			(dense && a.singleGroup())
+			(dense && (a.singleGroup() || a.coalesceClean(kcp)))
 	}
 	if !hold {
 		kcp.repairPending = false
