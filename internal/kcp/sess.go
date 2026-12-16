@@ -108,8 +108,9 @@ func (timeoutError) Temporary() bool { return true }
 
 // sendRequest defines a write request before encoding and transmission
 type sendRequest struct {
-	buffer []byte
-	oob    bool
+	buffer     []byte
+	oob        bool
+	interleave bool
 }
 
 // OOB callback function
@@ -235,7 +236,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 			// copy the data to a new buffer, and reserve header space
 			copy(bts[sess.headerSize:], buf)
 
-			sess.enqueuePostProcessing(sendRequest{bts, false})
+			sess.enqueuePostProcessing(sendRequest{buffer: bts})
 		}
 	})
 
@@ -624,6 +625,14 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 		s.kcp.timeouts = timeoutBudget{}
 		s.kcp.fecAckLimit = 0
 	}
+	p := manualPacing{rate: bytesPerSecond, overhead: s.headerSize}
+	if aead, ok := s.block.(*aeadCrypt); ok {
+		p.overhead += aead.Overhead()
+	}
+	if e := s.fecEncoder; e != nil {
+		p.data, p.parity = e.dataShards, e.parityShards
+	}
+	s.kcp.setManualPacing(p)
 	s.rateLimiter.Store(&sendPacer{Limiter: limiter})
 	s.mu.Unlock()
 }
@@ -668,6 +677,7 @@ func (s *UDPSession) postProcess() {
 		n++
 	}
 
+	var pair fecPair
 	for req := range s.chPostProcessing {
 		// Finish recycling any partial batch before discarding queued buffers.
 		if n == 0 && s.stopTx.Load() {
@@ -682,9 +692,10 @@ func (s *UDPSession) postProcess() {
 		// 1. FEC encoding
 		if s.fecEncoder != nil {
 			if !oob {
-				ecc = s.fecEncoder.encode(buf, maxFECEncodeLatency)
+				ecc = pair.encode(s.fecEncoder, buf, req.interleave, len(s.chPostProcessing) > 0)
 			} else {
 				s.fecEncoder.encodeOOB(buf)
+				ecc = pair.takePending()
 			}
 		}
 
@@ -937,7 +948,7 @@ func (s *UDPSession) SendOOB(data []byte) error {
 
 	// Enqueue the packet for post-processing.
 	// Performs OOB framing, encryption, and transmission, bypassing FEC and KCP.
-	return errors.WithStack(s.enqueuePostProcessing(sendRequest{buf, true}))
+	return errors.WithStack(s.enqueuePostProcessing(sendRequest{buffer: buf, oob: true}))
 }
 
 // Both callers hold s.mu, so delivery must never block. KCP can retransmit
@@ -947,6 +958,11 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	if s.isClosed() {
 		defaultBufferPool.Put(req.buffer)
 		return io.ErrClosedPipe
+	}
+	// Decide under the session lock. The encoder runs on another goroutine.
+	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
+		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
+			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
 	}
 	select {
 	case s.chPostProcessing <- req:
@@ -1075,7 +1091,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 			s.kcp.fecAckLimit = 0
 			if a := s.adaptive; a != nil && a.pacer != nil && a.maxWindow > 0 &&
 				!s.ackNoDelay && !s.fecDecoder.shouldTune && s.kcp.interval <= IKCP_INTERVAL {
-				s.kcp.fecAckLimit = min(16, s.fecDecoder.dataShards, int(s.kcp.rcv_wnd/2))
+				s.kcp.fecAckLimit, s.kcp.fecGap = s.fecDecoder.ackGaps(f.seqid(), s.kcp.rcv_wnd)
 			}
 			if ret := s.kcp.Input(data[fecHeaderSizePlus2:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 				kcpInErrors++

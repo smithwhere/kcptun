@@ -433,6 +433,11 @@ kcptun also checks whether the initial window fits in one batch of ACKs.
 If it does, it flushes ACKs after half that window so a peer with similar
 buffers need not wait for a timer. Immediate ACKs still take precedence.
 
+With both controls automatic, a buffer of at least 64 KiB and less than
+1 MiB gets a pacing bucket large enough for the smaller of the initial
+window and 16 datagrams. This reduces timer waits on small sockets.
+The initial rate and window calculations stay the same.
+
 On short paths, sockets with a budget of at least 64 KiB and less than
 1 MiB can probe a faster rate on the existing KCP update clock. A clean
 sample must cover two full windows and have a minimum RTT of 8 ms or less.
@@ -441,6 +446,16 @@ value. A probe raises neither the burst size nor the rate used to estimate
 the flight window. With the same ACK and RTT evidence, an uncapped socket
 using both automatic controls can try up to twice its initial window,
 within the role's default window. Manual rates remain fixed.
+
+On busy paths with a smoothed RTT above 8 ms and both controls automatic,
+the sender can alternate two adjacent FEC groups while preserving KCP
+data order. This requires two groups in flight, a combined group size of
+at most 64 datagrams, a KCP interval of at most 100 ms and delayed ACKs.
+With 10 data and 3 parity shards per group, a run of five losses inside
+a fully interleaved pair costs each group at most three shards. No extra
+parity is sent. The receiver can hold selective ACKs for a repairable
+gap until the next timer flush. Incomplete groups and longer bursts may
+still need retransmissions.
 
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
@@ -474,6 +489,15 @@ waiting batch and later queued packets without bypassing the limit. Packets
 with available credit can still be flushed on close. A client that owns its
 socket allows up to 100 ms for this final flush before closing the socket.
 Closing one accepted session leaves the listener and other sessions active.
+
+For a nonzero manual rate, an expiring retransmission timer also considers
+the estimated time to send outstanding data and receive acknowledgments
+from a similarly paced peer. This estimate includes framing and average
+parity overhead. It is capped at 60 seconds from the last transmission.
+It can delay timeout recovery for a real loss under a low rate cap.
+A lone unacknowledged segment keeps its normal timer on evaluation.
+ACK-driven retries remain available. Setting the rate to zero clears
+any extended deadlines.
 
 Explicit rates range from `0` to `4294967295` bytes/s. For example,
 `--ratelimit 1048576` specifies 1 MiB/s. Out-of-range positive values are

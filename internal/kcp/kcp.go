@@ -264,8 +264,10 @@ type KCP struct {
 	scanAfter uint32
 	scanValid bool
 	timeouts  timeoutBudget
+	manual    manualPacing
 
-	fecAckLimit int // maximum receive gap eligible for delayed ACKs, zero disables
+	fecGap      uint32 // leading gap recoverable before the next ACK batch
+	fecAckLimit int    // maximum receive gap eligible for delayed ACKs, zero disables
 	acklist     []ackItem
 	ackBatch    int // optional lower ACK flush threshold, zero keeps the MTU default
 
@@ -795,12 +797,11 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		atomic.StoreUint64(&DefaultSnmp.RingBufferSndBuffer, uint64(kcp.snd_buf.Len()))
 	}()
 
-	// A single missing segment can often be repaired by the next parity
-	// packet. Keep its ACKs for the cumulative filter. Do not wait for
-	// burst losses. Data, UNA, probes and timer flushes still go out.
+	// Only defer selective ACKs for gaps within the FEC repair budget.
+	// Data, UNA, probes and timer flushes still go out.
 	gap := kcp.rcv_buf.Len()
 	hold := flushType != IKCP_FLUSH_FULL && gap > 0 && gap < kcp.fecAckLimit &&
-		kcp.rcv_buf.segments[0].sn == kcp.rcv_nxt+1 && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+		kcp.rcv_buf.segments[0].sn-kcp.rcv_nxt <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
 	if !hold {
 		for i, ack := range kcp.acklist {
 			makeSpace(IKCP_OVERHEAD)
@@ -909,6 +910,8 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		}
 		since := current
 		kcp.scanValid = true
+		var paced uint32
+		checkPacing := kcp.manual.rate != 0
 		for i, n := start, kcp.snd_buf.Len(); i < n; i++ {
 			segment := kcp.snd_buf.at(i)
 			needsend := false
@@ -934,6 +937,20 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				change++
 				earlyRetransSegs++
 			} else if _itimediff(current, segment.resendts) >= 0 { // RTO
+				// Only inspect the flight on a would-be timeout, once per
+				// scan. ACK-driven recovery and RTO backoff stay independent.
+				if checkPacing {
+					paced = kcp.pacedRTO()
+					checkPacing = false
+				}
+				if paced > 0 && _itimediff(segment.ts+paced, current) > 0 {
+					segment.resendts = segment.ts + paced
+					nextUpdate = min(nextUpdate, segment.resendts-current)
+					if segment.fastack != 0 && segment.fastack != 0xffffffff {
+						kcp.scanValid = false
+					}
+					continue
+				}
 				if delay := kcp.timeouts.delay(since, n, kcp.rx_srtt); delay != 0 {
 					// Leave the deadline and all counters untouched. A new
 					// segment or ACK-driven retry later in the ring can still go.
