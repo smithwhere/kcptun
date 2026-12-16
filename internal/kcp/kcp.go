@@ -268,6 +268,7 @@ type KCP struct {
 
 	repairStart   uint32 // first observation of an interleaved gap
 	repairPending bool
+	fecPairLoss   bool   // decoder can repair two missing data shards in one group
 	fecGap        uint32 // leading gap recoverable before the next ACK batch
 	fecAckLimit   int    // maximum receive gap eligible for delayed ACKs, zero disables
 	acklist       []ackItem
@@ -551,6 +552,15 @@ func (kcp *KCP) parse_una(una uint32) int {
 		}
 	}
 	kcp.snd_buf.Discard(count)
+	// A stream of expiries can keep the old drain phase alive across
+	// multiple windows. Retire it only after cumulative ACKs (not SACKs)
+	// clear the original flight, even if new data filled those slots.
+	if b := &kcp.timeouts; b.remaining > 0 {
+		b.remaining -= count
+		if b.remaining <= 0 {
+			*b = timeoutBudget{pacing: b.pacing}
+		}
+	}
 	if count > 0 && kcp.manual.rate != 0 {
 		kcp.trimPacedTail()
 	}
@@ -608,6 +618,7 @@ func (kcp *KCP) parse_data(newseg segment) bool {
 // 'ackNoDelay' will trigger immediate ACK, but surely it will not be efficient in bandwidth
 func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 	snd_una := kcp.snd_una
+	hadGap := kcp.rcv_buf.Len() != 0
 	if len(data) < IKCP_OVERHEAD {
 		return -1
 	}
@@ -741,16 +752,30 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		}
 	}
 
-	// Start the grace period on the first out-of-order arrival, never
-	// on each timer tick. Only interleaved groups need the extra wait.
-	if kcp.rcv_buf.Len() == 0 || kcp.fecGap <= 1 || kcp.fecAckLimit == 0 || ackNoDelay {
+	// Anchor the wait to the first out-of-order arrival. A later
+	// packet behind the same hole must not restart an expired timer.
+	a := kcp.timeouts.pacing
+	if hadGap && pktType == IKCP_PACKET_FEC && kcp.repairPending && kcp.rcv_buf.Len() == 0 &&
+		!ackNoDelay && a.spacedFEC(kcp) && repairGrace(currentMs(), kcp.repairStart) == 0 {
+		a.promptACKs = min(a.dataShards, 16)
+	}
+	if kcp.rcv_buf.Len() == 0 || kcp.fecGap == 0 || kcp.fecAckLimit == 0 || ackNoDelay {
 		kcp.repairPending = false
-	} else if !kcp.repairPending && kcp.rx_srtt > 8 {
+	} else if !hadGap && kcp.rx_srtt > 8 {
+		if a != nil && a.unlimited && pktType == IKCP_PACKET_REGULAR {
+			a.noteGap(kcp.rcv_buf.segments[0].sn - kcp.rcv_nxt)
+		}
 		kcp.repairStart, kcp.repairPending = currentMs(), true
 	}
 
 	// Determine if we need to flush data segments or acks
 	if flushSegments != 0 {
+		// A recovered cumulative ACK can also advance our own window.
+		// Release the repair immediately even on a busy small socket.
+		if pktType == IKCP_PACKET_FEC && kcp.fecAckLimit > 0 && kcp.rcv_buf.Len() == 0 && len(kcp.acklist) > 0 {
+			kcp.flush(IKCP_FLUSH_FULL)
+			return 0
+		}
 		// Advance queued data and act on fast ACKs without waiting for a tick.
 		kcp.flush(flushEvent)
 	} else if n := len(kcp.acklist); n > 0 {
@@ -759,9 +784,26 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		// Use the long-path ACK clock on a small socket only when
 		// both directions are busy. A one-way flow keeps its normal
 		// half-window batch, as does a short path.
-		longPath := kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && n >= 8 &&
+		// Before the first RTT sample, a busy peer can fill its initial
+		// window with only a few cumulative ACKs. A short reverse-path
+		// burst can erase all of them. Use the same eight-ACK cadence.
+		cold := kcp.snd_una == 0 && kcp.rx_srtt == 0 && kcp.minRTT < 0 && a != nil && a.uncappedFEC(kcp) &&
+			kcp.snd_buf.Len() >= 2*a.dataShards && kcp.rcv_buf.Len() == 0
+		longPath := kcp.fecAckLimit > 0 && (kcp.rx_srtt > 8 || cold) && n >= 8 &&
 			(kcp.ackBatch == 0 || kcp.snd_buf.Len() >= kcp.ackBatch)
-		if ackNoDelay || repaired || longPath || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
+		// ACKs also fill outgoing FEC data slots. Release a pair of
+		// in-order ACKs to bring parity forward on a spaced duplex flow.
+		// After a slow repair, accelerate at most one group's worth
+		// of ACKs. Neither the repair itself nor a gap uses credit.
+		spaced := kcp.rcv_buf.Len() == 0 && a.spacedFEC(kcp)
+		// If short writes are already bringing parity forward, keep
+		// the regular four-packet batch and save the extra ACK slots.
+		prompt := spaced && (n >= 4 || a.tailTicks == 0 && n >= 2)
+		if spaced && a.tailTicks == 0 && !ackNoDelay && !repaired && n == 1 && a.promptACKs > 0 {
+			a.promptACKs--
+			prompt = true
+		}
+		if ackNoDelay || repaired || longPath || prompt || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
 			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
 		}
@@ -829,24 +871,47 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 
 	// Only defer selective ACKs for gaps within the FEC repair budget.
 	// A tick just before parity arrives can otherwise cause a fast retry
-	// for a recoverable loss. Only a burst that needs both interleaved
-	// groups can use the longer allowance, measured from the first gap.
+	// for a recoverable loss. A burst spanning interleaved groups or
+	// an isolated loss on a spaced flow may need the longer allowance.
 	gap := kcp.rcv_buf.Len()
 	var missing uint32
 	if gap > 0 {
 		missing = kcp.rcv_buf.segments[0].sn - kcp.rcv_nxt
 	}
+	// A dense automatic sender can act on expiry between ticks. Spaced
+	// writes and paced sockets need the regular tick: a repair group can
+	// straddle several writes or pacing batches.
+	a := kcp.timeouts.pacing
+	dense := a != nil && a.uncappedFEC(kcp) && kcp.snd_buf.Len() >= 8*a.dataShards
+	// A pair of missing data shards in a single group need not
+	// trigger adjacent retries while a short write is advancing parity.
+	// Keep the interleaving detector independent of that allowance.
+	maxGap := max(1, kcp.fecGap)
+	if gap > 0 && kcp.fecPairLoss && !kcp.interleavedFEC() && a.spacedFEC(kcp) && a.tailTicks > 0 {
+		maxGap = 2
+	}
 	var grace uint32
-	if kcp.repairPending && flushType == IKCP_FLUSH_FULL {
+	if kcp.repairPending && (flushType == IKCP_FLUSH_FULL || dense) {
 		now := currentMs()
 		grace = repairGrace(now, kcp.repairStart)
-		if kcp.interleavedFEC() && missing > kcp.fecGap/2 && missing <= kcp.fecGap {
+		if kcp.interleavedFEC() && missing > kcp.fecGap/2 && missing <= kcp.fecGap ||
+			missing <= maxGap && !kcp.interleavedFEC() && a.spacedFEC(kcp) {
 			limit := kcp.repairAllowance()
 			grace = max(grace, limit-min(limit, now-kcp.repairStart))
 		}
 	}
-	hold := (flushType != IKCP_FLUSH_FULL || grace > 0) && gap > 0 && gap < kcp.fecAckLimit &&
-		missing <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+	canWait := grace > 0 || (flushType != IKCP_FLUSH_FULL && (!dense || kcp.rx_srtt <= 8))
+	hold := canWait && gap > 0 && gap < kcp.fecAckLimit &&
+		missing <= maxGap && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+	// During duplex transfers an incidental write or UNA advance can
+	// flush one small ACK per packet. Coalesce at most three in-order
+	// ACKs. Explicit ACK flushes, repairs and the regular tick bypass it.
+	if flushType == flushEvent && gap == 0 && kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && len(kcp.acklist) < 4 {
+		batch := kcp.ackBatch
+		hold = (batch > 0 && kcp.snd_buf.Len() >= batch && len(kcp.acklist) < batch) ||
+			(dense && (a.singleGroup() || a.coalesceClean(kcp))) ||
+			(a.spacedFEC(kcp) && a.tailTicks > 0)
+	}
 	if !hold {
 		kcp.repairPending = false
 		for i, ack := range kcp.acklist {
@@ -990,14 +1055,15 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				change++
 				earlyRetransSegs++
 			} else if _itimediff(current, segment.resendts) >= 0 { // RTO
-				// Only inspect the flight on a would-be timeout, once per
-				// scan. ACK-driven recovery and RTO backoff stay independent.
+				// Count the manually paced flight once per scan.
+				// ACK-driven recovery and RTO backoff stay independent.
 				if checkPacing {
 					paced = kcp.pacedRTO()
 					checkPacing = false
 				}
-				if paced > 0 && _itimediff(segment.ts+paced, current) > 0 {
-					segment.resendts = segment.ts + paced
+				delay := max(paced, kcp.flightRTO(segment, n))
+				if delay > 0 && _itimediff(segment.ts+delay, current) > 0 {
+					segment.resendts = segment.ts + delay
 					nextUpdate = min(nextUpdate, segment.resendts-current)
 					if segment.fastack != 0 && segment.fastack != 0xffffffff {
 						kcp.scanValid = false

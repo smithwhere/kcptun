@@ -134,6 +134,7 @@ type (
 		// FEC codec
 		fecDecoder *fecDecoder
 		fecEncoder *fecEncoder
+		fecSlot    int // accepted KCP datagrams modulo the data shard count, under mu
 
 		// settings
 		remote     net.Addr   // remote peer address
@@ -371,7 +372,9 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 				// put the packets on wire immediately if the inflight window is full
 				// or if we've specified write no delay(NO merging of outgoing bytes)
 				// we don't have to wait until the periodical update() procedure uncorks.
+				before := s.kcp.snd_nxt
 				s.kcp.flush(flushEvent)
+				s.checkShortWrite(n, before)
 			}
 			s.mu.Unlock()
 			atomic.AddUint64(&DefaultSnmp.BytesSent, uint64(n))
@@ -392,6 +395,48 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 			return 0, errors.WithStack(io.ErrClosedPipe)
 		}
 	}
+}
+
+// Charge three groups of application data for each short-write
+// opportunity, so tiny writes by themselves cannot keep adding parity.
+// Only a PUSH actually released by this write can claim the credit.
+func (s *UDPSession) checkShortWrite(n int, before uint32) {
+	k := s.kcp
+	a := k.timeouts.pacing
+	if a == nil || !a.unlimited || a.dataShards == 0 || a.dataShards < 2*a.parityShards {
+		return
+	}
+	// Retain a byte floor even when the configured MTU is tiny.
+	budget := 3 * a.dataShards * max(512, int(k.mss))
+	a.tailBytes = min(budget, a.tailBytes+n)
+	if a.tailBytes == budget && n > 0 && n < int(k.mss)/2 && k.snd_nxt == before+1 && a.spacedFEC(k) {
+		if s.finishFECTail(a) {
+			a.tailTicks = 2
+		}
+	}
+}
+
+// Advance up to one group with ordinary window advertisements. An
+// interleaved pair already in progress still finishes normally. WINS
+// carries no stream data and elicits no ACK. Caller holds mu, so no
+// other producer can spend the checked queue capacity.
+func (s *UDPSession) finishFECTail(a *sendControl) bool {
+	k := s.kcp
+	left := a.dataShards - s.fecSlot
+	if s.fecSlot == 0 || left > min(9, 3*a.parityShards) || s.dup != 0 || s.writeDelay ||
+		k.interval > IKCP_INTERVAL || k.snd_queue.Len() != 0 ||
+		cap(s.chPostProcessing)-len(s.chPostProcessing) < left {
+		return false
+	}
+	a.tailBytes = 0
+	// An old advertisement must never look like a connection reset
+	// (SN zero) if a new conversation has reused the UDP address.
+	win := segment{conv: k.conv, cmd: IKCP_CMD_WINS, sn: 1, wnd: k.wnd_unused(), una: k.rcv_nxt}
+	for range left {
+		win.encode(k.buffer)
+		k.output(k.buffer, IKCP_OVERHEAD)
+	}
+	return true
 }
 
 func (s *UDPSession) isClosed() bool {
@@ -491,7 +536,7 @@ func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
 	if s.adaptive != nil && sndwnd > 0 {
 		s.adaptive.maxWindow = 0
-		if p := s.rateLimiter.Load(); p != nil && p.shared != nil {
+		if p := s.rateLimiter.Load(); p != nil && (p.shared != nil || p.packetFloor != 0) {
 			s.rateLimiter.Store(&sendPacer{Limiter: p.Limiter, minCharge: p.minCharge})
 		}
 		s.kcp.ackBatch = 0
@@ -795,24 +840,26 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 			}
 		}
 		batch := queue[:count]
-		bytesToSend := 0
+		bytesToSend, charge := 0, 0
 		for i := range batch {
-			bytesToSend += len(batch[i].Buffers[0])
+			n := len(batch[i].Buffers[0])
+			bytesToSend += n
+			if paced {
+				charge += max(n, limiter.packetFloor)
+			}
 		}
-		if paced && !s.waitForPacing(limiter.Limiter, limiter.cost(bytesToSend)) {
-			return
-		}
-		if paced && limiter.shared != nil && !s.waitForSharedPacing(limiter.shared, limiter.cost(bytesToSend)) {
-			return
+		if paced {
+			charge = limiter.cost(charge)
+			if !s.waitForPacing(limiter.Limiter, charge) {
+				return
+			}
+			if limiter.shared != nil && !s.waitForSharedPacing(limiter.shared, charge) {
+				return
+			}
 		}
 		s.tx(batch)
-		if paced && limiter.minCharge != 0 {
-			// Late timer wakeups must not give the next tiny-socket datagram
-			// a head start. Only the post-processing worker consumes tokens.
-			now := time.Now()
-			if credit := int(limiter.TokensAt(now)); credit > 0 {
-				limiter.AllowN(now, credit)
-			}
+		if paced && (limiter.minCharge != 0 || limiter.packetFloor != 0) {
+			limiter.trimBurst(time.Now(), charge)
 		}
 		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
 		queue = queue[len(batch):]
@@ -1002,16 +1049,21 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	}
 	// Decide under the session lock. The encoder runs on another goroutine.
 	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
-		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
+		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay && !a.singleGroup() &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
-		// One isolated retry can be the first segment of a run split
-		// across ACKs. A confirmed burst spans feedback periods.
-		// A clean-period probe ends on the first new retry or drop.
-		req.preferPair = s.kcp.ackRetries < 2 || a.retryRun >= 2 || a.burstTicks > 0 ||
-			(a.pairProbe && !a.queueDrop && s.kcp.retransmits == a.retransmits)
+		// After a short write, require a dense batch before pairing.
+		// A few adjacent retries alone can keep two slow groups
+		// waiting for each other across many subsequent writes.
+		req.preferPair = a.preferPair(s.kcp) && (a.tailTicks == 0 || s.kcp.snd_buf.Len() >= 8*e.dataShards)
 	}
 	select {
 	case s.chPostProcessing <- req:
+		if e := s.fecEncoder; e != nil && !req.oob {
+			s.fecSlot++
+			if s.fecSlot == e.dataShards {
+				s.fecSlot = 0
+			}
+		}
 		return nil
 	default:
 		if s.adaptive != nil {
@@ -1139,10 +1191,15 @@ func (s *UDPSession) kcpInput(data []byte) {
 			s.kcp.fecAckLimit = 0
 			if a := s.adaptive; a != nil && a.pacer != nil && a.maxWindow > 0 &&
 				!s.ackNoDelay && !s.fecDecoder.shouldTune && s.kcp.interval <= IKCP_INTERVAL {
+				s.kcp.fecPairLoss = s.fecDecoder.parityShards >= 2
 				s.kcp.fecAckLimit, s.kcp.fecGap = s.fecDecoder.ackGaps(f.seqid(), s.kcp.rcv_wnd)
 			}
+			pending := k.repairPending
 			if ret := s.kcp.Input(data[fecHeaderSizePlus2:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 				kcpInErrors++
+			}
+			if !pending && k.repairPending {
+				s.fecDecoder.gapGroup = f.seqid() / uint32(s.fecDecoder.shardSize)
 			}
 		}
 
@@ -1162,10 +1219,22 @@ func (s *UDPSession) kcpInput(data []byte) {
 			defaultBufferPool.Put(r)
 		}
 
-		// On a small paced socket a complete window can arrive just
+		// A spaced flow normally waits longer for parity. If the group
+		// is already short even counting every remaining shard, release
+		// selective ACKs after the ordinary reordering grace. A later
+		// shard can still repair the gap before the retry arrives.
+		if k.repairPending && len(k.acklist) > 0 && !k.interleavedFEC() &&
+			k.timeouts.pacing.spacedFEC(k) && s.fecDecoder.shortOfShards(f.seqid()) &&
+			repairGrace(currentMs(), k.repairStart) == 0 {
+			k.repairPending = false
+			k.flush(IKCP_FLUSH_FULL)
+		}
+
+		// On a paced socket or a busy FEC path a full window can arrive just
 		// after a timer tick. Probe before waking the writer, under the
 		// same lock and with the same loss and credit checks as update.
-		if a := k.timeouts.pacing; a != nil && a.probeLimit > 0 && k.snd_una != previousUNA &&
+		if a := k.timeouts.pacing; a != nil && k.snd_una != previousUNA &&
+			(a.probeLimit > 0 || a.uncappedFEC(k)) &&
 			!a.hadLoss && a.speed == a.baseRate && k.minRTT > 8 && k.snd_una-a.una >= k.snd_wnd &&
 			(k.snd_wnd < a.maxWindow || k.snd_wnd < a.longLimit(k)) {
 			s.adjustSend(time.Now())

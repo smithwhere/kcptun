@@ -437,15 +437,26 @@ window and leaves the burst size unchanged. With a minimum RTT above 8 ms,
 a full window of clean ACKs can advance this estimate early. At 128 KiB
 to below 1 MiB of socket budget, the automatic client can grow from 128
 to 256 packets, subject to the paced flight estimate and peer credit.
-Smaller sockets retain their original ceiling.
+A client with FEC and a budget of 64 KiB to below 128 KiB can probe
+beyond 128 packets under the additional conditions below.
 
-At 256 packets the client can probe one more step, up to 512 packets.
-This requires a full window of ACK progress without retries or local send
-queue drops, at least half a window still in flight, interleaved FEC from
-the peer and a smoothed RTT within 25% of the sample minimum. Each sample
-rechecks these conditions. Peer credit and one paced RTT still cap growth.
-For example, at 128 KiB, 1350-byte MTU, 10+3 FEC and 40 ms minimum RTT,
-the paced limit is 382 packets. The pacing rate and burst stay unchanged.
+A busy client can probe one more step, from 128 to 256 packets for the
+smaller tier or from 256 to 512 packets for the larger tier. This requires
+a full window of ACK progress at the original rate without retries or local
+send queue drops, at least half a window still in flight, interleaved FEC
+from the peer and a smoothed RTT within 25% of the sample minimum. With
+the same evidence, a paced sender below its normal limit can skip one
+startup step and grow up to fourfold within that limit. Each sample checks
+peer credit and one paced RTT. At a 1350-byte MTU, 10+3 FEC and 40 ms
+minimum RTT, the paced limits are 191 packets at 64 KiB and 382 at
+128 KiB. The pacing rate and burst stay unchanged.
+
+At 128 KiB to below 1 MiB, a busy client can skip the intermediate
+256-packet step and grow up to threefold. This requires the same clean
+interleaved traffic, at least three quarters of the window still in
+flight, a minimum RTT above two update intervals and a smoothed RTT
+within 12.5% of that minimum. The paced flight estimate and peer credit
+still apply.
 
 When both controls are automatic and the socket budget is at least 64 KiB,
 kcptun also checks whether the initial window fits in one batch of ACKs.
@@ -454,7 +465,10 @@ buffers need not wait for a timer. With FEC, delayed ACKs and a smoothed
 RTT above 8 ms, the receiver can flush after eight ACKs if it has at
 least that half-window in flight in the other direction. A full window
 of ACK progress can also advance the paced window estimate before waking
-the writer. Immediate ACKs still take precedence.
+the writer. Incidental writes and send-window advances on these busy
+connections can batch up to three in-order ACKs. A timer tick, an explicit
+ACK flush or completion of a repair releases them. Immediate ACKs still
+take precedence.
 
 With both controls automatic, a buffer of at least 64 KiB and less than
 1 MiB gets a pacing bucket large enough for the smaller of the initial
@@ -472,10 +486,18 @@ within the role's default window. Manual rates remain fixed.
 
 With both controls automatic and at least 1 MiB of socket budget, a busy
 path with a minimum RTT above 8 ms can grow past the initial client limit.
-Each probe needs a full window of ACKs. It can at most double the window,
-bounded by the peer's advertised credit, half the socket budget including
-average FEC overhead, and 1,024 packets. The feedback rules below decide
-when to allow a probe, hold the limits or reduce them.
+Each probe needs a full window of ACKs and normally doubles the window.
+With FEC and delayed ACKs, the sender can probe on ACK arrival. It can
+triple the window when the minimum RTT exceeds eight update intervals and
+at least half the window is still in flight, or exceeds two intervals
+with at least three quarters still in flight. Both cases require clean
+delivery at the original rate and a smoothed RTT within 12.5% of the
+minimum. On the first step beyond the normal client window, a sender
+meeting the three-quarter occupancy condition can try four times that
+window if the available ceiling is at least six times the window.
+Peer credit, half the socket budget including average FEC
+overhead, and 1,024 packets still cap the result.
+The feedback rules below decide when to probe, hold or reduce the limits.
 
 For a 64 KiB to below 1 MiB budget, fully automatic sessions on a listener
 share one peak-rate token bucket. A multi-session client also shares one
@@ -486,7 +508,12 @@ This limits bursts when several timers wake late, at the cost of some
 additional wait under contention. Closing a session cancels its wait.
 On Linux, a busy shared or overflowing listener can read ahead while the
 previous batch is processed in order. This uses the existing receive buffers
-and one additional worker per affected, owned UDP listener.
+and one additional worker per affected, owned UDP listener. Linux UDP
+batch reads start with 64 descriptors from the existing pool. On owned
+sockets a full 64- or 128-packet read triggers one nonblocking read of
+the same size before decryption. A full read doubles the next batch up
+to 256. A read using at most a quarter of the descriptors halves the
+batch down to 64. This cannot recover packets lost before the first read.
 
 On busy paths with a smoothed RTT above 8 ms and both controls automatic,
 the sender can alternate two adjacent FEC groups while preserving KCP
@@ -501,6 +528,17 @@ ordinary single groups release parity sooner. After a clean feedback
 period with at least two groups of ACK progress, the sender tries pairs
 again. A new retry or local queue drop cancels this probe. Idle periods
 do not start a probe.
+
+At a socket budget of at least 1 MiB, two distinct incoming single-segment
+gaps within eight feedback periods also enable the cadence check. This
+can release parity earlier for spaced duplex writes. A third distinct
+gap favors single groups even during dense writes, so a transfer can end
+with at most one incomplete group after any active pair completes.
+The signal expires after eight periods without another such gap.
+A new leading gap at least
+as wide as the parity count (at least three segments) clears the signal
+and favors pairs for four feedback periods. Different loss patterns in
+the two directions can make this hint less reliable.
 
 Two consecutive ACK-driven retries restore the preference for pairs
 while the run continues in the current feedback period. A run covering
@@ -518,12 +556,57 @@ them even if writes stop. An out-of-band write or close also drains them.
 This can add up to 5 ms before a second repair shard becomes available.
 
 The receiver can hold selective ACKs for a repairable gap until the next
-timer flush. Interleaved traffic normally allows 3 ms from the first gap
-on a longer path. A gap wider than one group's parity budget but within
-two groups' budget can use up to one KCP interval, bounded by a quarter
-of the smoothed RTT and 10 ms. Later packets do not restart this wait.
+timer flush. On a longer path, a single missing segment in an ordinary
+FEC group and repairable gaps in interleaved traffic normally allow 3 ms
+from the first gap. An interleaved gap wider than one group's parity
+budget but within two groups' budget can use up to one KCP interval,
+bounded by a quarter of the smoothed RTT and 10 ms. Later packets do
+not restart this wait. With at least 1 MiB of socket budget and eight
+groups in flight, an intervening write or ACK flush can release the gap
+as soon as the deadline passes. A busy sender can coalesce up to three
+in-order ACKs on incidental flushes when repeated isolated gaps favor
+single groups or when the path is clean and at its original rate.
+Before the first cumulative ACK and RTT sample, an automatic FEC sender
+with at least 1 MiB of socket budget and two groups in flight can already
+return a cumulative ACK every eight in-order segments. This spreads the
+ACKs for the first window across more datagrams.
 Repair releases the cumulative ACK immediately. Incomplete groups and
 longer bursts may still need retransmissions.
+
+With at least 1 MiB of socket budget, two to fewer than eight FEC groups
+in flight and repeated isolated gaps favoring single groups, a duplex
+flow can flush after two in-order ACKs. ACK packets also fill outgoing
+FEC slots, so parity can arrive sooner on a path with spaced writes.
+This uses more packets and may increase bandwidth use. A single missing
+segment in non-interleaved traffic can wait for repair up to the same
+bounded interval as a wide interleaved gap. Both changes require delayed
+ACKs, a smoothed RTT above 8 ms, peer credit, the original automatic rate
+and no local queue drop in the sample.
+
+If FEC closes a gap after at least 3 ms on such a flow, the receiver can
+send individual in-order ACKs for up to one data group (at most 16).
+The next feedback sample clears this allowance. This can use more
+datagrams. If the group in which a gap appeared is already missing more
+shards than parity can cover, the receiver can release selective ACKs
+after the initial 3 ms instead of waiting for the extended deadline.
+Reordering can cause a premature retry. The receiver keeps the group
+available for late repair.
+
+On these spaced duplex flows, a short write (less than half an MSS)
+can advance the next parity boundary. After three data groups' worth
+of application bytes, the sender can fill up to nine vacant slots with
+standard KCP window advertisements. Each carries the current cumulative
+ACK and consumes ordinary pacing credit. No application data is repeated.
+This requires at least twice as many data shards as parity shards, no
+queued data and room for the whole batch. A final partial group may use
+one more batch if the newest data remains unacknowledged after an idle
+tick. This trades some extra datagrams for a shorter wait for parity.
+
+For up to two feedback periods after a short write advances parity,
+in-order ACKs can batch in fours. Two adjacent losses can share the
+single-group repair wait if the decoder has enough parity. During this
+time, a moderate flight needs a dense batch to start an interleaved
+pair. A wide incoming gap or repeated bursts of retries end this policy.
 
 KCP timestamps data before UDP pacing. With both controls automatic, a
 finite pacing rate and a smoothed RTT above 8 ms, the first timeout for a
@@ -545,6 +628,32 @@ uses it when the peer is interleaving FEC. The sender uses the larger
 of the repair and serialization allowances and preserves a longer
 existing timeout.
 
+On sockets with at least 1 MiB of budget, delayed FEC ACKs and
+positive peer credit, two to fewer than eight groups in flight allow
+one extra smoothed RTT (up to 48 ms) in place of the ACK interval if
+longer. From two groups onward, the sender also rechecks the current
+RTO when a first transmission expires. Any extension based on that
+sample ends within twice the original base RTO and at most 100 ms
+beyond it. Both deadlines use the original send time. These waits can
+delay recovery when the path has actually lost data and no later
+packet triggers an ACK-driven retry.
+
+If several retransmission timers expire together, a fully automatic
+sender can normally retry two segments immediately. With FEC, a smoothed RTT
+above 8 ms and at least four groups of data in flight (two groups on
+sockets with at least 1 MiB of budget), it allows up to
+one smoothed RTT (at most 48 ms) for ACKs before releasing more timeout
+retries in batches. For at least eight groups and a wait above 12 ms,
+only one probe is sent immediately. With at least 1 MiB of socket budget
+the sender then retries one more expired segment after that wait and
+allows a second wait of the same length before draining the batch
+(at most 96 ms in total). If fewer than two groups remain,
+the wait falls to at most 12 ms. The remaining retries are spread across
+up to 32 scheduling slots. A cumulative ACK covering the original flight
+retires its budget even when new data has filled the window. These limits
+can delay recovery of additional genuine losses. ACK-driven retries and
+new data bypass this wait.
+
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
 retries are fast or early retransmissions, at most one per 32 newly
@@ -554,6 +663,16 @@ pacing rate once per interval. Local send queue drops always trigger this
 reduction. An unlimited session uses a finite reference rate of 128
 times the buffer size per second,
 capped at 1 GiB/s, before the first reduction.
+
+During startup a fully automatic FEC session with at least 1 MiB of
+socket budget can hold both limits on opening timeouts. This applies
+only to the first four segments with no more data queued, no in-order
+receive progress, no cumulative ACK progress or RTT sample, and no
+ACK-driven retry.
+The peer window must be open. Each segment still backs off on timeout
+and all retries are counted. This avoids repeatedly halving both limits
+before the bulk transfer starts. Local send queue drops still take
+precedence.
 
 For a buffer budget of 64 KiB to below 1 MiB, a fully automatic FEC
 session at its initial pacing rate can hold both limits on a single
@@ -587,11 +706,20 @@ cannot guarantee lossless UDP delivery. The receive window, KCP wire format,
 peer configuration and tcpraw behavior are unchanged.
 
 Explicit rates charge the actual bytes of each outgoing datagram, including
-FEC parity and duplicate packets. Automatic pacing does the same except
-when the socket budget is below 3,000 bytes. These tiny sockets reserve
-a full 1,500-byte pacing slot even for short packets, so multiple small
-packets cannot spend one slot together. Large groups are sent in order in batches
-of up to 64 datagrams (at most 96,000 bytes). A datagram always stays intact.
+FEC parity and duplicate packets. Automatic pacing normally does the same.
+Below 3,000 bytes of socket budget, a packet reserves a full 1,500-byte
+slot. With FEC and both controls automatic, short packets also consume
+receive queue space. From 64 KiB to below 128 KiB, each datagram costs
+at least the configured MTU plus one eighth, capped at 1,500 bytes.
+From 128 KiB to below 256 KiB, the minimum is half the MTU. This applies
+to both the session and shared pacers. At 64 KiB to below 128 KiB,
+after a batch costing at least half a bucket the session keeps at most
+half a bucket of unused credit. At 128 KiB to below 256 KiB, the batch
+cost plus the remaining credit is capped at one and a half buckets.
+This limits catch-up bursts after a late wakeup without
+discarding other sessions' shared credit. Byte counters still report actual
+traffic. Large groups are sent in order in batches of up to 64 datagrams
+(at most 96,000 bytes). A datagram always stays intact.
 
 Closing a session cancels a pending rate-limit wait. The sender discards the
 waiting batch and later queued packets without bypassing the limit. Packets

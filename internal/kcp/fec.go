@@ -100,6 +100,7 @@ type fecDecoder struct {
 	// Last two data positions determine the ACK policy.
 	lastData              uint32
 	interleaved, seenData bool
+	gapGroup              uint32 // group in which the leading KCP gap was observed
 
 	// Most recent group, including incomplete groups.
 	newestShardId uint32
@@ -163,6 +164,21 @@ func (dec *fecDecoder) ackGaps(id, window uint32) (int, uint32) {
 		return min(32, 2*dec.dataShards, int(window/2)), uint32(2 * dec.parityShards)
 	}
 	return min(16, dec.dataShards, int(window/2)), 1
+}
+
+// With packets in sequence, no suffix can complete this group if
+// more than the parity budget is already missing. Reordering can
+// change the estimate, so keep the shards for late recovery.
+func (dec *fecDecoder) shortOfShards(id uint32) bool {
+	if dec.shouldTune || id >= dec.paws {
+		return false
+	}
+	size := uint32(dec.shardSize)
+	if id/size != dec.gapGroup {
+		return false
+	}
+	g := dec.shardSet[id/size]
+	return g != nil && !g.complete && int(id%size)+1 > len(g.packets)+dec.parityShards
 }
 
 // decode a fec packet

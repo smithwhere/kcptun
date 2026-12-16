@@ -95,6 +95,44 @@ func (prev *recvDropCounter) observe(oob []byte) {
 	}
 }
 
+// ReadBatch prepares every descriptor even for a single packet. Use a
+// smaller slice of the same slab for light traffic. Grow on a full read,
+// and leave hysteresis before shrinking a busy receive queue.
+const minReadBatch = batchSize / 4
+
+func nextReadBatch(n, width int) int {
+	if n >= width {
+		return min(batchSize, 2*width)
+	}
+	if n <= width/4 {
+		return max(minReadBatch, width/2)
+	}
+	return width
+}
+
+// A full read can leave the tail of a burst in a small socket queue while
+// the first batch is decrypted. Try the spare half of the next batch now,
+// without waiting for new traffic. Never read ahead on a borrowed socket.
+func readUDPBatch(conn batchConn, msgs []ipv4.Message, width int, owned bool) (int, error) {
+	n, err := conn.ReadBatch(msgs[:width], 0)
+	if err != nil {
+		return 0, err
+	}
+	if !owned || n < width || n == len(msgs) {
+		return n, nil
+	}
+	m, err := conn.ReadBatch(msgs[n:min(2*width, len(msgs))], unix.MSG_DONTWAIT)
+	if err != nil {
+		// recvmmsg can return -1. Preserve the first batch even on a
+		// terminal error, and report that error after delivering it.
+		if errors.Is(err, unix.EAGAIN) {
+			return n, nil
+		}
+		return n, err
+	}
+	return n + m, nil
+}
+
 // readLoop is the optimized version of readLoop for linux utilizing recvmmsg syscall
 func (s *UDPSession) readLoop() {
 	// default version
@@ -115,15 +153,13 @@ func (s *UDPSession) readLoop() {
 	}
 	msgs := newReadBatch(s.conn)
 	var drops recvDropCounter
+	width := minReadBatch
 
 	for {
-		count, err := s.platform.batchConn.ReadBatch(msgs, 0)
-		if err != nil {
-			s.notifyReadError(errors.WithStack(err))
-			return
-		}
+		count, err := readUDPBatch(s.platform.batchConn, msgs, width, s.ownConn)
+		width = nextReadBatch(count, width)
 
-		if s.isClosed() {
+		if count > 0 && s.isClosed() {
 			return
 		}
 
@@ -154,6 +190,10 @@ func (s *UDPSession) readLoop() {
 			// source and size has validated
 			s.packetInput(msg.Buffers[0][:msg.N])
 		}
+		if err != nil {
+			s.notifyReadError(errors.WithStack(err))
+			return
+		}
 	}
 }
 
@@ -170,6 +210,7 @@ func (l *Listener) monitor() {
 	// x/net version
 	msgs := newReadBatch(l.conn)
 	var drops recvDropCounter
+	width := minReadBatch
 
 	handle := func(batch []ipv4.Message) {
 		for i := range batch {
@@ -181,12 +222,13 @@ func (l *Listener) monitor() {
 		}
 	}
 	for !l.monitorStopped() {
-		count, err := batchConn.ReadBatch(msgs, 0)
+		count, err := readUDPBatch(batchConn, msgs, width, l.ownConn)
+		width = nextReadBatch(count, width)
+		handle(msgs[:count])
 		if err != nil {
 			l.notifyReadError(errors.WithStack(err))
 			return
 		}
-		handle(msgs[:count])
 		// Only pipeline a busy, owned listener. Borrowed sockets may
 		// outlive the listener and have their own interruption policy.
 		if l.ownConn && (count >= 16 || drops != 0) {
