@@ -151,15 +151,15 @@ func (k *KCP) initialRTO(flight int) uint32 {
 		return k.rx_rto
 	}
 	rtt := uint32(k.rx_srtt)
+	// Repair and serialization can overlap. A temporary rate cut must
+	// not remove the repair allowance just as the path starts losing data.
+	deadline := k.rx_rto
+	paired := a.probeLimit > 0 && k.interleavedFEC()
+	if (a.unlimited || paired) && a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
+		deadline = max(deadline, min(IKCP_RTO_MAX, rtt+k.interval+k.repairAllowance()))
+	}
 	if a.limit() == rate.Inf {
-		// On a busy FEC flight, parity and the resulting cumulative
-		// ACK can cross a timer boundary even without a local pacer.
-		// Never add slack on top of an already variable RTT.
-		if a.dataShards > 0 && flight >= 2*a.dataShards && k.interval <= IKCP_INTERVAL {
-			grace := min(k.interval, rtt/4, 10)
-			return max(k.rx_rto, min(IKCP_RTO_MAX, rtt+k.interval+grace))
-		}
-		return k.rx_rto
+		return deadline
 	}
 	speed := uint64(a.speed)
 	ms := (2000*uint64(flight)*a.wireBytes + speed - 1) / speed
@@ -168,7 +168,7 @@ func (k *KCP) initialRTO(flight int) uint32 {
 	slack := uint32(min(ms, uint64(rtt), 50))
 	// The interval may have changed since the last RTT sample.
 	base := min(k.rx_rto, rtt+k.interval)
-	return max(k.rx_rto, min(IKCP_RTO_MAX, base+slack))
+	return max(deadline, min(IKCP_RTO_MAX, base+slack))
 }
 
 // Return zero to send now or the time until a deferred retry in milliseconds.
@@ -225,6 +225,7 @@ type sendControl struct {
 	lastRetry       uint32
 	retryRun        int
 	burstTicks      int
+	pairProbe       bool // clean ACK progress after earlier isolated retries
 }
 
 // A run of ACK-driven retries spanning the parity budget suggests burst
@@ -309,8 +310,8 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 			a.longWindow = uint32(min(1024, uint64(budget)/(2*a.wireBytes)))
 		}
 		if window && !a.unlimited && budget >= 128<<10 {
-			// Paced sockets can drain several times per round trip. Allow
-			// one extra client window within the measured flight estimate.
+			// Start with one extra client window. A busy duplex flight
+			// can probe further within the measured pacing budget.
 			a.longWindow = 256
 		}
 		if window && a.probeLimit > 0 && s.l != nil {
@@ -341,19 +342,33 @@ func (a *sendControl) pacedFlight(rtt int32) uint32 {
 	return uint32(rate * uint64(min(rtt, 1000)) / (1000 * a.wireBytes))
 }
 
+// Use the same ceiling for checking an early probe and applying growth.
+// A busy paced client can take one extra step after reaching 256 packets
+// if the peer is also interleaving and delivery is clean. Recheck the
+// evidence every sample, without changing the rate or burst bucket.
+func (a *sendControl) longLimit(k *KCP) uint32 {
+	limit := a.longWindow
+	if !a.unlimited && limit > a.maxWindow && k.minRTT > 8 {
+		if k.snd_wnd >= limit && k.interleavedFEC() && k.snd_buf.Len() >= int(k.snd_wnd/2) &&
+			k.rx_srtt <= k.minRTT+k.minRTT/4 && k.retransmits == a.retransmits {
+			limit *= 2
+		}
+		limit = min(limit, a.pacedFlight(k.minRTT))
+	}
+	return min(limit, k.rmt_wnd)
+}
+
 // A socket can drain repeatedly before an ACK arrives. With automatic
 // pacing, allow up to one RTT of paced data on a busy path.
 // Prefer the shortest sample from this interval so transient queueing
 // does not increase the window. The token bucket's burst stays unchanged.
-func (a *sendControl) growWindow(current, acked, peer uint32, rtt int32, fast bool) uint32 {
+func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
+	current, rtt := k.snd_wnd, k.minRTT
 	// Beyond the role's normal limit require a full window of progress and
 	// peer credit. The KCP sender also applies the live peer window.
 	if a.pacer != nil && a.longWindow > a.maxWindow && a.speed == a.baseRate &&
 		rtt > 8 && current >= a.maxWindow && !a.hadLoss {
-		limit := min(peer, a.longWindow)
-		if !a.unlimited {
-			limit = min(limit, a.pacedFlight(rtt))
-		}
+		limit := a.longLimit(k)
 		if acked >= current && limit > current {
 			return min(2*current, limit)
 		}
@@ -408,11 +423,20 @@ func (s *UDPSession) feedback(acked uint32) sendFeedback {
 	timeouts := retries - (k.ackRetries - a.ackRetries)
 	sparse := retries <= uint64(acked)/32
 
-	// Require two codewords of progress, peer credit and little RTT
-	// inflation. Manual controls and small sockets keep their old policy.
-	if e != nil && a.unlimited && k.timeouts.pacing == a && k.rmt_wnd != 0 &&
-		k.minRTT > 8 && k.rx_srtt <= k.minRTT+k.minRTT/4 &&
-		acked >= uint32(2*e.dataShards) &&
+	healthyFEC := e != nil && k.timeouts.pacing == a && k.rmt_wnd != 0 &&
+		k.minRTT > 8 && k.rx_srtt <= k.minRTT+k.minRTT/4
+	// A small paced window can straddle two feedback periods. Allow
+	// one selective retry after half a sample, but only grow on a full
+	// window at the normal sparse ratio. Never mask a timeout here.
+	if healthyFEC && a.probeLimit > 0 && a.speed == a.baseRate && timeouts == 0 &&
+		acked >= uint32(max(16, e.dataShards)) && retries <= max(1, uint64(acked)/32) {
+		if sparse && acked >= k.snd_wnd {
+			return sendProgress
+		}
+		return sendHold
+	}
+	// Large sockets can tolerate some timeouts after two codewords.
+	if healthyFEC && a.unlimited && acked >= uint32(2*e.dataShards) &&
 		retries <= uint64(acked)/8 && timeouts <= uint64(acked)/16 {
 		// Only a full window with sparse retries may probe for growth.
 		if acked >= k.snd_wnd && sparse && timeouts <= uint64(acked)/64 {
@@ -445,7 +469,7 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		uint64(acked) >= 2*uint64(k.snd_wnd) && k.snd_wnd >= a.baseWindow
 	window := k.snd_wnd
 	if !loss && acked > 0 && a.maxWindow > 0 {
-		window = a.growWindow(k.snd_wnd, acked, k.rmt_wnd, rtt, fast)
+		window = a.growWindow(k, acked, fast)
 	}
 	probeRate := fast && a.speed < a.probeLimit
 	probeWindow := busy && window > k.snd_wnd && (rtt > 8 || fast && a.unlimited)
@@ -455,6 +479,11 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		return
 	}
 	a.next = now.Add(min(time.Second, max(100*time.Millisecond, 2*time.Duration(k.rx_srtt)*time.Millisecond)))
+	// An old pair of isolated retries should not permanently disable
+	// interleaving. Probe again after two codewords of clean progress.
+	// A hold, an idle period or a local queue drop is not evidence.
+	a.pairProbe = a.dataShards > 0 && acked >= uint32(2*a.dataShards) &&
+		!loss && k.retransmits == a.retransmits && k.rx_srtt > 8
 	a.hadLoss = loss
 	a.retryRun = 0
 	if a.burstTicks > 0 {

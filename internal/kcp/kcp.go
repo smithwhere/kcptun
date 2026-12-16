@@ -756,10 +756,11 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 	} else if n := len(kcp.acklist); n > 0 {
 		// Keep the peer moving when its window can fill before the next KCP tick.
 		repaired := pktType == IKCP_PACKET_FEC && kcp.fecAckLimit > 0 && kcp.rcv_buf.Len() == 0
-		// Beyond the short-path threshold used by adaptive send, avoid
-		// waiting for a full MTU of ACKs. Small sockets already have
-		// their own ACK clock.
-		longPath := kcp.fecAckLimit > 0 && kcp.ackBatch == 0 && kcp.rx_srtt > 8 && n >= 8
+		// Use the long-path ACK clock on a small socket only when
+		// both directions are busy. A one-way flow keeps its normal
+		// half-window batch, as does a short path.
+		longPath := kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && n >= 8 &&
+			(kcp.ackBatch == 0 || kcp.snd_buf.Len() >= kcp.ackBatch)
 		if ackNoDelay || repaired || longPath || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
 			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
@@ -778,6 +779,17 @@ func (kcp *KCP) wnd_unused() uint16 {
 func repairGrace(now, start uint32) uint32 {
 	const limit = 3
 	return limit - min(limit, now-start)
+}
+
+// The receiver permits wider gaps only on interleaved FEC traffic
+// with automatic controls and delayed ACKs.
+func (kcp *KCP) interleavedFEC() bool {
+	return kcp.fecAckLimit > 0 && kcp.fecGap > 1
+}
+
+// Bound both ends of an interleaved repair by the same time budget.
+func (kcp *KCP) repairAllowance() uint32 {
+	return min(kcp.interval, uint32(max(0, kcp.rx_srtt))/4, 10)
 }
 
 // flush pending data
@@ -817,14 +829,24 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 
 	// Only defer selective ACKs for gaps within the FEC repair budget.
 	// A tick just before parity arrives can otherwise cause a fast retry
-	// for a recoverable loss. Cap the extra timer delay at three ms.
+	// for a recoverable loss. Only a burst that needs both interleaved
+	// groups can use the longer allowance, measured from the first gap.
 	gap := kcp.rcv_buf.Len()
+	var missing uint32
+	if gap > 0 {
+		missing = kcp.rcv_buf.segments[0].sn - kcp.rcv_nxt
+	}
 	var grace uint32
 	if kcp.repairPending && flushType == IKCP_FLUSH_FULL {
-		grace = repairGrace(currentMs(), kcp.repairStart)
+		now := currentMs()
+		grace = repairGrace(now, kcp.repairStart)
+		if kcp.interleavedFEC() && missing > kcp.fecGap/2 && missing <= kcp.fecGap {
+			limit := kcp.repairAllowance()
+			grace = max(grace, limit-min(limit, now-kcp.repairStart))
+		}
 	}
 	hold := (flushType != IKCP_FLUSH_FULL || grace > 0) && gap > 0 && gap < kcp.fecAckLimit &&
-		kcp.rcv_buf.segments[0].sn-kcp.rcv_nxt <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+		missing <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
 	if !hold {
 		kcp.repairPending = false
 		for i, ack := range kcp.acklist {

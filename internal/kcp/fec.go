@@ -563,11 +563,20 @@ func (p *fecPair) encode(e *fecEncoder, b []byte, allow, more bool) [][]byte {
 	p.left--
 	if p.left%2 == 1 {
 		ecc := e.encode(b, maxFECEncodeLatency)
-		// Interleave parity too, but never wait for another write.
-		// An intervening OOB request also drains the pending parity.
-		if p.left == 1 && more {
-			p.pending = ecc
-			return nil
+		if p.left == 1 {
+			if more {
+				p.pending = ecc
+				return nil
+			}
+			// A write boundary can separate the last two data shards.
+			// Send one repair immediately. Leave the rest for the next
+			// shard or the bounded tail timer in postProcess. Sending
+			// all three here could lose the last data and all its parity
+			// in a single five-packet burst.
+			if allow && len(ecc) > 1 {
+				p.pending = ecc[1:]
+				return ecc[:1]
+			}
 		}
 		return ecc
 	}
@@ -587,5 +596,7 @@ func (p *fecPair) encode(e *fecEncoder, b []byte, allow, more bool) [][]byte {
 	for i := range first {
 		p.parity = append(p.parity, first[i], ecc[i])
 	}
+	// One first-group parity shard may already be on the wire.
+	p.parity = append(p.parity, ecc[len(first):]...)
 	return p.parity
 }

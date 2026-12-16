@@ -682,92 +682,97 @@ func (s *UDPSession) postProcess() {
 		n++
 	}
 
+	// Data and parity go through the same encryption and pacing path,
+	// including parity released without another application write.
+	seal := func(b []byte) []byte {
+		switch block := s.block.(type) {
+		case nil:
+		case *aeadCrypt:
+			nonce := b[:block.NonceSize()]
+			fillRand(nonce)
+			return block.Seal(nonce, nonce, b[len(nonce):], nil)
+		default:
+			fillRand(b[:nonceSize])
+			binary.LittleEndian.PutUint32(b[nonceSize:], crc32.ChecksumIEEE(b[cryptHeaderSize:]))
+			block.Encrypt(b, b)
+		}
+		return b
+	}
+	enqueueParity := func(shards [][]byte) {
+		for _, shard := range shards {
+			// The encoder reuses its parity storage.
+			b := seal(shard)
+			enqueue(append(defaultBufferPool.Get()[:0], b...))
+		}
+	}
+	flush := func() {
+		s.transmitQueue(queue[:n])
+		for i := range n {
+			defaultBufferPool.Put(queue[i].Buffers[0])
+			queue[i].Buffers[0] = nil
+		}
+		n = 0
+	}
+
 	var pair fecPair
-	for req := range s.chPostProcessing {
+	var tail *time.Timer
+	for {
+		var req sendRequest
+		var ok bool
+		if pair.pending != nil && len(s.chPostProcessing) == 0 {
+			// Only parity can wait. The last data and first repair shard
+			// have already gone through transmitQueue. Reuse one timer.
+			const wait = 5 * time.Millisecond
+			if tail == nil {
+				tail = time.NewTimer(wait)
+			} else {
+				tail.Reset(wait)
+			}
+			select {
+			case req, ok = <-s.chPostProcessing:
+				tail.Stop()
+			case <-tail.C:
+				enqueueParity(pair.takePending())
+				flush()
+				continue
+			}
+		} else {
+			req, ok = <-s.chPostProcessing
+		}
+		if !ok {
+			if pair.pending != nil {
+				enqueueParity(pair.takePending())
+				flush()
+			}
+			return
+		}
 		// Finish recycling any partial batch before discarding queued buffers.
 		if n == 0 && s.stopTx.Load() {
+			pair.takePending()
 			defaultBufferPool.Put(req.buffer)
 			continue
 		}
 		buf := req.buffer
-		oob := req.oob
-
 		var ecc [][]byte
-
-		// 1. FEC encoding
 		if s.fecEncoder != nil {
-			if !oob {
+			if req.oob {
+				s.fecEncoder.encodeOOB(buf)
+				ecc = pair.takePending()
+			} else {
 				queued := len(s.chPostProcessing)
 				allow := req.interleave && (req.preferPair || pair.ready(currentMs(), queued, s.fecEncoder.dataShards))
 				ecc = pair.encode(s.fecEncoder, buf, allow, queued > 0)
-			} else {
-				s.fecEncoder.encodeOOB(buf)
-				ecc = pair.takePending()
 			}
 		}
 
-		// 2. Encryption
-		switch block := s.block.(type) {
-		case nil:
-		case *aeadCrypt: // AEAD mode
-			nonceSize := block.NonceSize()
-
-			dst := buf[:nonceSize]
-			nonce := buf[:nonceSize]
-			plaintext := buf[nonceSize:]
-
-			fillRand(nonce)
-			buf = block.Seal(dst, nonce, plaintext, nil)
-
-			for k := range ecc {
-				dst := ecc[k][:nonceSize]
-				nonce := ecc[k][:nonceSize]
-				plaintext := ecc[k][nonceSize:]
-
-				fillRand(nonce)
-				ecc[k] = block.Seal(dst, nonce, plaintext, nil)
-			}
-		default: // Cipher Feedback (CFB) mode
-			fillRand(buf[:nonceSize])
-			checksum := crc32.ChecksumIEEE(buf[cryptHeaderSize:])
-			binary.LittleEndian.PutUint32(buf[nonceSize:], checksum)
-			block.Encrypt(buf, buf)
-
-			for k := range ecc {
-				fillRand(ecc[k][:nonceSize])
-				checksum := crc32.ChecksumIEEE(ecc[k][cryptHeaderSize:])
-				binary.LittleEndian.PutUint32(ecc[k][nonceSize:], checksum)
-				block.Encrypt(ecc[k], ecc[k])
-			}
-		}
-
-		// 3. TxQueue
+		buf = seal(buf)
 		enqueue(buf)
-
-		// dup copies for testing if set
 		for i := 0; i < s.dup; i++ {
-			bts := defaultBufferPool.Get()[:len(buf)]
-			copy(bts, buf)
-			enqueue(bts)
+			enqueue(append(defaultBufferPool.Get()[:0], buf...))
 		}
-
-		// parity
-		for k := range ecc {
-			bts := defaultBufferPool.Get()[:len(ecc[k])]
-			copy(bts, ecc[k])
-			enqueue(bts)
-		}
-
-		// transmit when chPostProcessing is empty or we've reached max batch size
+		enqueueParity(ecc)
 		if len(s.chPostProcessing) == 0 || n >= maxBatchSize {
-			txqueue := queue[:n]
-			s.transmitQueue(txqueue)
-			// recycle
-			for k := range txqueue {
-				defaultBufferPool.Put(txqueue[k].Buffers[0])
-				txqueue[k].Buffers[0] = nil
-			}
-			n = 0
+			flush()
 		}
 	}
 }
@@ -999,9 +1004,11 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
 		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
-		// Preserve burst protection until selective ACKs give us
-		// evidence of the loss pattern on this particular flow.
-		req.preferPair = s.kcp.ackRetries == 0 || a.burstTicks > 0
+		// One isolated retry can be the first segment of a run split
+		// across ACKs. A confirmed burst spans feedback periods.
+		// A clean-period probe ends on the first new retry or drop.
+		req.preferPair = s.kcp.ackRetries < 2 || a.retryRun >= 2 || a.burstTicks > 0 ||
+			(a.pairProbe && !a.queueDrop && s.kcp.retransmits == a.retransmits)
 	}
 	select {
 	case s.chPostProcessing <- req:
@@ -1121,6 +1128,8 @@ func (s *UDPSession) kcpInput(data []byte) {
 			s.fecDecoder = newFECDecoder(1, 1)
 		}
 
+		k := s.kcp
+		previousUNA := k.snd_una
 		// KCP input for data packets
 		// only data packets are fed into kcp directly
 		// parity packets are only used for recovery
@@ -1151,6 +1160,15 @@ func (s *UDPSession) kcpInput(data []byte) {
 			}
 			// recycle the buffer
 			defaultBufferPool.Put(r)
+		}
+
+		// On a small paced socket a complete window can arrive just
+		// after a timer tick. Probe before waking the writer, under the
+		// same lock and with the same loss and credit checks as update.
+		if a := k.timeouts.pacing; a != nil && a.probeLimit > 0 && k.snd_una != previousUNA &&
+			!a.hadLoss && a.speed == a.baseRate && k.minRTT > 8 && k.snd_una-a.una >= k.snd_wnd &&
+			(k.snd_wnd < a.maxWindow || k.snd_wnd < a.longLimit(k)) {
+			s.adjustSend(time.Now())
 		}
 
 		// to notify the readers to receive the data if there's any
