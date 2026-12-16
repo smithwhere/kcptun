@@ -369,7 +369,7 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 				// put the packets on wire immediately if the inflight window is full
 				// or if we've specified write no delay(NO merging of outgoing bytes)
 				// we don't have to wait until the periodical update() procedure uncorks.
-				s.kcp.flush(IKCP_FLUSH_FULL)
+				s.kcp.flush(flushEvent)
 			}
 			s.mu.Unlock()
 			atomic.AddUint64(&DefaultSnmp.BytesSent, uint64(n))
@@ -488,6 +488,7 @@ func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	if s.adaptive != nil && sndwnd > 0 {
 		s.adaptive.maxWindow = 0
 		s.kcp.ackBatch = 0
+		s.kcp.fecAckLimit = 0
 	}
 	s.kcp.WndSize(sndwnd, rcvwnd)
 	s.mu.Unlock()
@@ -523,6 +524,9 @@ func (s *UDPSession) SetStreamMode(enable bool) {
 func (s *UDPSession) SetACKNoDelay(nodelay bool) {
 	s.mu.Lock()
 	s.ackNoDelay = nodelay
+	if nodelay {
+		s.kcp.fecAckLimit = 0
+	}
 	s.mu.Unlock()
 }
 
@@ -615,6 +619,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 	if s.adaptive != nil {
 		s.adaptive.pacer = nil
 		s.kcp.ackBatch = 0
+		s.kcp.fecAckLimit = 0
 	}
 	s.rateLimiter.Store(&sendPacer{Limiter: limiter})
 	s.mu.Unlock()
@@ -643,11 +648,26 @@ func (s *UDPSession) Control(f func(conn net.PacketConn) error) error {
 //	KCP output -> FEC encoding -> CRC32 integrity -> Encryption -> TxQueue
 func (s *UDPSession) postProcess() {
 	defer close(s.postDone)
-	txqueue := make([]ipv4.Message, 0, devBacklog)
+	// Each write is synchronous. Reuse one single-buffer vector per slot
+	// and grow only if the last request adds extra copies or parity.
+	queue := make([]ipv4.Message, maxBatchSize)
+	vectors := make([][]byte, maxBatchSize)
+	for i := range queue {
+		queue[i].Addr = s.remote
+		queue[i].Buffers = vectors[i : i+1 : i+1]
+	}
+	n := 0
+	enqueue := func(b []byte) {
+		if n == len(queue) {
+			queue = append(queue, ipv4.Message{Addr: s.remote, Buffers: make([][]byte, 1)})
+		}
+		queue[n].Buffers[0] = b
+		n++
+	}
 
 	for req := range s.chPostProcessing {
 		// Finish recycling any partial batch before discarding queued buffers.
-		if len(txqueue) == 0 && s.stopTx.Load() {
+		if n == 0 && s.stopTx.Load() {
 			defaultBufferPool.Put(req.buffer)
 			continue
 		}
@@ -701,38 +721,32 @@ func (s *UDPSession) postProcess() {
 		}
 
 		// 3. TxQueue
-		var msg ipv4.Message
-		msg.Addr = s.remote
-
-		// original copy, move buf to txqueue directly
-		msg.Buffers = [][]byte{buf}
-		txqueue = append(txqueue, msg)
+		enqueue(buf)
 
 		// dup copies for testing if set
 		for i := 0; i < s.dup; i++ {
 			bts := defaultBufferPool.Get()[:len(buf)]
 			copy(bts, buf)
-			msg.Buffers = [][]byte{bts}
-			txqueue = append(txqueue, msg)
+			enqueue(bts)
 		}
 
 		// parity
 		for k := range ecc {
 			bts := defaultBufferPool.Get()[:len(ecc[k])]
 			copy(bts, ecc[k])
-			msg.Buffers = [][]byte{bts}
-			txqueue = append(txqueue, msg)
+			enqueue(bts)
 		}
 
 		// transmit when chPostProcessing is empty or we've reached max batch size
-		if len(s.chPostProcessing) == 0 || len(txqueue) >= maxBatchSize {
+		if len(s.chPostProcessing) == 0 || n >= maxBatchSize {
+			txqueue := queue[:n]
 			s.transmitQueue(txqueue)
 			// recycle
 			for k := range txqueue {
 				defaultBufferPool.Put(txqueue[k].Buffers[0])
-				txqueue[k].Buffers = nil
+				txqueue[k].Buffers[0] = nil
 			}
-			txqueue = txqueue[:0]
+			n = 0
 		}
 	}
 }
@@ -1053,6 +1067,13 @@ func (s *UDPSession) kcpInput(data []byte) {
 		// only data packets are fed into kcp directly
 		// parity packets are only used for recovery
 		if f.flag() == typeData {
+			// Respect manual pacing, windows and immediate ACKs. Bound the
+			// wait by a small fraction of a window even with large FEC groups.
+			s.kcp.fecAckLimit = 0
+			if a := s.adaptive; a != nil && a.pacer != nil && a.maxWindow > 0 &&
+				!s.ackNoDelay && !s.fecDecoder.shouldTune && s.kcp.interval <= IKCP_INTERVAL {
+				s.kcp.fecAckLimit = min(16, s.fecDecoder.dataShards, int(s.kcp.rcv_wnd/2))
+			}
 			if ret := s.kcp.Input(data[fecHeaderSizePlus2:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 				kcpInErrors++
 			}
@@ -1102,6 +1123,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
+		s.kcp.fecAckLimit = 0
 		if ret := s.kcp.Input(data, IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 			atomic.AddUint64(&DefaultSnmp.KCPInErrors, 1)
 		}

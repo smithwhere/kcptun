@@ -81,6 +81,16 @@ func (r *RingBuffer[T]) Pop() (T, bool) {
 	return value, true
 }
 
+// at returns the element at a logical offset in [0, Len()). The caller
+// must not keep it across a modification of the ring.
+func (r *RingBuffer[T]) at(i int) *T {
+	i += r.head
+	if i >= len(r.elements) {
+		i -= len(r.elements)
+	}
+	return &r.elements[i]
+}
+
 // Peek returns the element at the head of the ring without removing it.
 // It returns the zero value and false if the ring is empty.
 func (r *RingBuffer[T]) Peek() (*T, bool) {
