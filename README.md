@@ -425,24 +425,38 @@ initial value. The sender estimates one round trip of data from its pacing
 rate and the shortest recent ACK delay (up to 1 s), allowing for FEC parity.
 Growth requires ACK progress covering at least half the current window,
 stays within the role's default window, and leaves the burst size unchanged.
+With a minimum RTT above 8 ms, a full window of clean ACKs can advance
+this estimate on the next KCP update without waiting for the normal sample.
+
+When both controls are automatic and the socket budget is at least 64 KiB,
+kcptun also checks whether the initial window fits in one batch of ACKs.
+If it does, it flushes ACKs after half that window so a peer with similar
+buffers need not wait for a timer. Immediate ACKs still take precedence.
 
 On short paths, sockets with a budget of at least 64 KiB and less than
 1 MiB can probe a faster rate on the existing KCP update clock. A clean
 sample must cover two full windows and have a minimum RTT of 8 ms or less.
 Each successful probe can double the rate up to four times its starting
 value. A probe raises neither the burst size nor the rate used to estimate
-the flight window. Manual rates remain fixed.
+the flight window. With the same ACK and RTT evidence, an uncapped socket
+using both automatic controls can try up to twice its initial window,
+within the role's default window. Manual rates remain fixed.
 
 The sender checks for KCP retransmissions and local send queue drops every
-two smoothed round trips, bounded to 100 ms through 1 s. On loss it halves
-the automatic window and pacing rate once per interval. An unlimited session
-uses a finite reference rate of 128 times the buffer size per second, capped
-at 1 GiB/s, before the first reduction. After loss, clean intervals with
-new ACKs gradually restore the rate and window. At full pacing speed the
-window can double per interval up to the estimated target. Idle sessions
-do not recover until data is acknowledged. A healthy large socket returns to unlimited
-pacing. A shared listener's receive drop count cannot identify a single sender
-and is excluded from this calculation.
+two smoothed round trips, bounded to 100 ms through 1 s. If the only
+retries are fast or early retransmissions, at most one per 32 newly
+acknowledged segments, the sender holds both limits and skips probing.
+A timeout, a local send queue drop or a higher retry ratio halves the
+automatic window and pacing rate once per interval. An unlimited session
+uses a finite reference rate of 128 times the buffer size per second,
+capped at 1 GiB/s, before the first reduction.
+
+After a reduction, a clean interval with a full window of ACKs can double
+the window and rate toward their targets. Lighter traffic recovers in
+smaller steps. Idle sessions wait for ACKs. A healthy large socket returns
+to unlimited pacing. These signals cannot determine exactly where a packet
+was lost. A shared listener's receive drop count cannot identify a single
+sender and is excluded from this calculation.
 
 Smaller bursts can cost throughput, especially on high-delay links. Pacing
 cannot guarantee lossless UDP delivery. The receive window, KCP wire format,
