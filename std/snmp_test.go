@@ -14,7 +14,7 @@ import (
 
 func TestSnmpRecordUpgrade(t *testing.T) {
 	header := append([]string{"Unix"}, kcp.DefaultSnmp.Header()...)
-	old := strings.Join(header[:len(header)-2], ",") + "\n"
+	old := strings.Join(header[:len(header)-5], ",") + "\n"
 	for _, upgrade := range []bool{false, true} {
 		path := filepath.Join(t.TempDir(), "stats.csv")
 		dest := path
@@ -41,7 +41,20 @@ func TestSnmpRecordUpgrade(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || string(got) != old {
 				t.Fatalf("old CSV modified: %q, %v", got, err)
 			}
-			if err := os.WriteFile(dest, []byte(old), 0600); err != nil {
+			previous := strings.Join(header[:len(header)-3], ",") + "\n"
+			if err := os.WriteFile(dest, []byte(previous), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeSnmpRecord(path); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(dest); err != nil || string(got) != previous {
+				t.Fatal("v2 file changed")
+			}
+			if got, err := os.ReadFile(path + ".v3"); err != nil || !strings.HasPrefix(string(got), strings.Join(header, ",")+"\n") {
+				t.Fatal("missing v3 header")
+			}
+			if err := os.WriteFile(path+".v3", []byte(old), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if err := writeSnmpRecord(path); !errors.Is(err, errSnmpHeader) {

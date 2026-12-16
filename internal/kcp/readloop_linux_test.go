@@ -97,3 +97,51 @@ func TestRecvDropsLoopback(t *testing.T) {
 		t.Fatalf("SO_RXQ_OVFL = %d, want %d", drops, want)
 	}
 }
+
+type scriptedReadBatch struct {
+	batchConn
+	calls  int
+	second chan struct{}
+}
+
+func (r *scriptedReadBatch) ReadBatch(b []ipv4.Message, flags int) (int, error) {
+	r.calls++
+	if r.calls == 2 {
+		close(r.second)
+	}
+	n := 1 + r.calls%len(b)
+	for i := range b[:n] {
+		b[i].Buffers[0][0] = byte(r.calls)
+	}
+	if r.calls == 23 {
+		return n, net.ErrClosed
+	}
+	return n, nil
+}
+
+func TestListenerReadAhead(t *testing.T) {
+	src := &scriptedReadBatch{second: make(chan struct{})}
+	b := make([]ipv4.Message, batchSize)
+	for i := range b {
+		b[i].Buffers = [][]byte{{0}}
+	}
+	received := 0
+	err := readAhead(src, b, func(m []ipv4.Message) {
+		received++
+		if received == 1 {
+			select {
+			case <-src.second:
+			case <-time.After(time.Second):
+				t.Error("read blocked on processing")
+			}
+		}
+		for _, msg := range m {
+			if got := int(msg.Buffers[0][0]); got != received {
+				t.Errorf("batch %d read as %d", received, got)
+			}
+		}
+	})
+	if err != net.ErrClosed || received != 23 {
+		t.Fatalf("batches %d err %v", received, err)
+	}
+}

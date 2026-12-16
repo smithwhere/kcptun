@@ -43,3 +43,13 @@ func writeTempConfig(t *testing.T, content string) string {
 	}
 	return path
 }
+
+func TestExampleAutomaticSending(t *testing.T) {
+	var cfg Config
+	if err := parseJSONConfig(&cfg, "../dist/server.json.example"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ManualRate || cfg.ManualWindow {
+		t.Fatal("example overrides adaptive UDP sending")
+	}
+}

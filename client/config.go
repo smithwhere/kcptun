@@ -23,6 +23,7 @@
 package main
 
 import (
+	"github.com/smithwhere/kcptun/internal/kcp"
 	"github.com/smithwhere/kcptun/std"
 )
 
@@ -34,6 +35,7 @@ type Config struct {
 	Conn           int    `json:"conn"`
 	AutoExpire     int    `json:"autoexpire"`
 	ScavengeTTL    int    `json:"scavengettl"`
+	pacing         *kcp.PacingGroup
 }
 
 func parseJSONConfig(config *Config, path string) error {

@@ -266,10 +266,12 @@ type KCP struct {
 	timeouts  timeoutBudget
 	manual    manualPacing
 
-	fecGap      uint32 // leading gap recoverable before the next ACK batch
-	fecAckLimit int    // maximum receive gap eligible for delayed ACKs, zero disables
-	acklist     []ackItem
-	ackBatch    int // optional lower ACK flush threshold, zero keeps the MTU default
+	repairStart   uint32 // first observation of an interleaved gap
+	repairPending bool
+	fecGap        uint32 // leading gap recoverable before the next ACK batch
+	fecAckLimit   int    // maximum receive gap eligible for delayed ACKs, zero disables
+	acklist       []ackItem
+	ackBatch      int // optional lower ACK flush threshold, zero keeps the MTU default
 
 	buffer []byte
 	output output_callback
@@ -549,6 +551,9 @@ func (kcp *KCP) parse_una(una uint32) int {
 		}
 	}
 	kcp.snd_buf.Discard(count)
+	if count > 0 && kcp.manual.rate != 0 {
+		kcp.trimPacedTail()
+	}
 	return count
 }
 
@@ -736,6 +741,14 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		}
 	}
 
+	// Start the grace period on the first out-of-order arrival, never
+	// on each timer tick. Only interleaved groups need the extra wait.
+	if kcp.rcv_buf.Len() == 0 || kcp.fecGap <= 1 || kcp.fecAckLimit == 0 || ackNoDelay {
+		kcp.repairPending = false
+	} else if !kcp.repairPending && kcp.rx_srtt > 8 {
+		kcp.repairStart, kcp.repairPending = currentMs(), true
+	}
+
 	// Determine if we need to flush data segments or acks
 	if flushSegments != 0 {
 		// Advance queued data and act on fast ACKs without waiting for a tick.
@@ -760,6 +773,11 @@ func (kcp *KCP) wnd_unused() uint16 {
 		return uint16(int(kcp.rcv_wnd) - kcp.rcv_queue.Len())
 	}
 	return 0
+}
+
+func repairGrace(now, start uint32) uint32 {
+	const limit = 3
+	return limit - min(limit, now-start)
 }
 
 // flush pending data
@@ -798,11 +816,17 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	}()
 
 	// Only defer selective ACKs for gaps within the FEC repair budget.
-	// Data, UNA, probes and timer flushes still go out.
+	// A tick just before parity arrives can otherwise cause a fast retry
+	// for a recoverable loss. Cap the extra timer delay at three ms.
 	gap := kcp.rcv_buf.Len()
-	hold := flushType != IKCP_FLUSH_FULL && gap > 0 && gap < kcp.fecAckLimit &&
+	var grace uint32
+	if kcp.repairPending && flushType == IKCP_FLUSH_FULL {
+		grace = repairGrace(currentMs(), kcp.repairStart)
+	}
+	hold := (flushType != IKCP_FLUSH_FULL || grace > 0) && gap > 0 && gap < kcp.fecAckLimit &&
 		kcp.rcv_buf.segments[0].sn-kcp.rcv_nxt <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
 	if !hold {
+		kcp.repairPending = false
 		for i, ack := range kcp.acklist {
 			makeSpace(IKCP_OVERHEAD)
 			// filter jitters caused by bufferbloat
@@ -897,6 +921,9 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	current := currentMs()
 	var change, lostSegs, fastRetransSegs, earlyRetransSegs uint64
 	nextUpdate = kcp.interval
+	if hold && grace != 0 {
+		nextUpdate = min(nextUpdate, grace)
+	}
 
 	if flushType != IKCP_FLUSH_ACKONLY {
 		// Preserve the earlier deadline when skipping the in-flight prefix.
@@ -912,6 +939,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		kcp.scanValid = true
 		var paced uint32
 		checkPacing := kcp.manual.rate != 0
+		var initialRTO uint32
 		for i, n := start, kcp.snd_buf.Len(); i < n; i++ {
 			segment := kcp.snd_buf.at(i)
 			needsend := false
@@ -920,8 +948,11 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 			}
 			if segment.xmit == 0 { // initial transmit
 				needsend = true
+				if initialRTO == 0 {
+					initialRTO = kcp.initialRTO(n)
+				}
 				segment.rto = kcp.rx_rto
-				segment.resendts = current + segment.rto
+				segment.resendts = current + initialRTO
 			} else if segment.fastack >= resent && segment.fastack != 0xFFFFFFFF { // fast retransmit
 				needsend = true
 				segment.fastack = 0xFFFFFFFF // must wait until RTO to reset
@@ -1031,7 +1062,8 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		if change > 0 {
 			inflight := kcp.snd_nxt - kcp.snd_una
 			kcp.ssthresh = max(inflight/2, IKCP_THRESH_MIN)
-			kcp.cwnd = kcp.ssthresh + resent
+			// The disabled fast-retry sentinel is not a window increment.
+			kcp.cwnd = kcp.ssthresh + uint32(max(0, kcp.fastresend))
 			kcp.incr = kcp.cwnd * kcp.mss
 		}
 

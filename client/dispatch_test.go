@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/smithwhere/kcptun/internal/smux"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/smithwhere/kcptun/internal/kcp"
+	"github.com/smithwhere/kcptun/internal/smux"
 )
 
 type closeProbe struct{ closed chan struct{} }
@@ -396,5 +398,27 @@ func TestDispatchClosesUnclaimedConnection(t *testing.T) {
 	case <-conn.closed:
 	case <-time.After(300 * time.Millisecond):
 		t.Fatal("unclaimed connection leaked")
+	}
+}
+
+func TestDispatchDropCounters(t *testing.T) {
+	var lock sync.Mutex
+	before := kcp.DefaultSnmp.Copy()
+	for _, depths := range [][2]int{{1, 0}, {0, 1}} {
+		c := &closeProbe{make(chan struct{})}
+		slot := make(chan struct{}, depths[1])
+		dispatchSlot(&lock, make(chan struct{}, depths[0]), slot, time.Second, c, func(context.Context) { t.Error("unexpected dispatch") })
+		select {
+		case <-c.closed:
+		default:
+			t.Fatal("rejection did not close connection")
+		}
+		if len(slot) != 0 {
+			t.Fatal("leaked slot on global rejection")
+		}
+	}
+	after := kcp.DefaultSnmp.Copy()
+	if after.ClientSlotDrops-before.ClientSlotDrops != 1 || after.ClientPendingDrops-before.ClientPendingDrops != 1 {
+		t.Fatal("expected one local and one global rejection")
 	}
 }

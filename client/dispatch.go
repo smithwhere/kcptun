@@ -4,7 +4,10 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/smithwhere/kcptun/internal/kcp"
 )
 
 type transferKey struct{}
@@ -34,12 +37,14 @@ func dispatchSlot(slot *sync.Mutex, pending, slotPending chan struct{}, timeout 
 	select {
 	case slotPending <- struct{}{}:
 	default:
+		atomic.AddUint64(&kcp.DefaultSnmp.ClientSlotDrops, 1)
 		conn.Close()
 		return
 	}
 	select {
 	case pending <- struct{}{}:
 	default:
+		atomic.AddUint64(&kcp.DefaultSnmp.ClientPendingDrops, 1)
 		<-slotPending
 		conn.Close()
 		return

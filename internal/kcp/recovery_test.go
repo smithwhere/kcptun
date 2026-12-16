@@ -268,7 +268,7 @@ func TestTransmitQueueReuse(t *testing.T) {
 }
 
 func TestAdaptiveTimeoutBudget(t *testing.T) {
-	b := timeoutBudget{enabled: true}
+	b := timeoutBudget{pacing: new(sendControl)}
 	for _, tick := range []uint32{math.MaxUint32, 0, 1} {
 		for i := range 5 {
 			if (b.delay(tick, 64, 0) == 0) != (i < 4) {
@@ -278,7 +278,7 @@ func TestAdaptiveTimeoutBudget(t *testing.T) {
 	}
 	// Repeated callbacks cannot renew the allowance or move the deadline,
 	// even across clock wrap. After the wait, normal batches can resume.
-	b = timeoutBudget{enabled: true}
+	b = timeoutBudget{pacing: new(sendControl)}
 	start := uint32(math.MaxUint32 - 4)
 	for _, tc := range []struct{ at, want uint32 }{{0, 0}, {1, 0}, {2, 8}, {9, 1}, {10, 0}, {10, 0}, {10, 1}, {11, 0}} {
 		if got := b.delay(start+tc.at, 32, 40); got != tc.want {
@@ -290,7 +290,7 @@ func TestAdaptiveTimeoutBudget(t *testing.T) {
 	s := &UDPSession{kcp: k}
 	s.EnableAdaptiveSend(128<<10, 1350, true, true)
 	const burst = 2
-	if !k.timeouts.enabled {
+	if k.timeouts.pacing == nil {
 		t.Fatal("missing adaptive timeout budget")
 	}
 	send := func() { k.Send([]byte{1}) }
@@ -320,12 +320,12 @@ func TestAdaptiveTimeoutBudget(t *testing.T) {
 		t.Fatal("lost or duplicated a deferred retry")
 	}
 	s.SetRateLimit(0)
-	if k.timeouts.enabled {
+	if k.timeouts.pacing != nil {
 		t.Fatal("manual rate retained timeout budget")
 	}
 	s.EnableAdaptiveSend(128<<10, 1350, true, true)
 	s.SetWindowSize(16, 32)
-	if k.timeouts.enabled {
+	if k.timeouts.pacing != nil {
 		t.Fatal("manual window retained timeout budget")
 	}
 }

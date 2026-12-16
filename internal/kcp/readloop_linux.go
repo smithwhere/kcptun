@@ -171,19 +171,68 @@ func (l *Listener) monitor() {
 	msgs := newReadBatch(l.conn)
 	var drops recvDropCounter
 
+	handle := func(batch []ipv4.Message) {
+		for i := range batch {
+			msg := &batch[i]
+			if msg.NN > 0 {
+				drops.observe(msg.OOB[:msg.NN])
+			}
+			l.packetInput(msg.Buffers[0][:msg.N], msg.Addr)
+		}
+	}
 	for !l.monitorStopped() {
 		count, err := batchConn.ReadBatch(msgs, 0)
 		if err != nil {
 			l.notifyReadError(errors.WithStack(err))
 			return
 		}
-
-		for i := range count {
-			msg := &msgs[i]
-			if msg.NN > 0 {
-				drops.observe(msg.OOB[:msg.NN])
+		handle(msgs[:count])
+		// Only pipeline a busy, owned listener. Borrowed sockets may
+		// outlive the listener and have their own interruption policy.
+		if l.ownConn && (count >= 16 || drops != 0) {
+			l.sessionLock.RLock()
+			shared := len(l.sessions) > 1
+			l.sessionLock.RUnlock()
+			if shared || drops != 0 {
+				l.notifyReadError(errors.WithStack(readAhead(batchConn, msgs, handle)))
+				return
 			}
-			l.packetInput(msg.Buffers[0][:msg.N], msg.Addr)
+		}
+	}
+}
+
+// readAhead drains UDP while one ordered consumer decrypts and processes the
+// previous batch. Partition the existing receive slab and reuse a slot only
+// after the consumer returns it. Drain already-read data before reporting EOF.
+func readAhead(conn batchConn, msgs []ipv4.Message, handle func([]ipv4.Message)) error {
+	const slots = 4
+	free := make(chan []ipv4.Message, slots)
+	ready := make(chan []ipv4.Message, slots)
+	done := make(chan struct{})
+	width := len(msgs) / slots
+	for i := range slots {
+		free <- msgs[i*width : (i+1)*width : (i+1)*width]
+	}
+	go func() {
+		defer close(done)
+		for b := range ready {
+			handle(b)
+			free <- b[:cap(b)]
+		}
+	}()
+	for {
+		b := <-free
+		n, err := conn.ReadBatch(b, 0)
+		if n > 0 {
+			ready <- b[:n]
+		}
+		if err != nil {
+			close(ready)
+			<-done
+			return err
+		}
+		if n == 0 {
+			free <- b
 		}
 	}
 }

@@ -63,12 +63,13 @@ func writeSnmpRecord(path string) error {
 	name := logdir + now.Format(logfile)
 	header := append([]string{"Unix"}, kcp.DefaultSnmp.Header()...)
 	row := append([]string{strconv.FormatInt(now.Unix(), 10)}, kcp.DefaultSnmp.ToSlice()...)
-	err := appendSnmpRecord(name, header, row)
-	if errors.Is(err, errSnmpHeader) {
-		// Leave files written by earlier versions intact across upgrades.
-		return appendSnmpRecord(name+".v2", header, row)
+	// A second upgrade may already have both historical CSV headers.
+	for _, suffix := range []string{"", ".v2", ".v3"} {
+		if err := appendSnmpRecord(name+suffix, header, row); !errors.Is(err, errSnmpHeader) {
+			return err
+		}
 	}
-	return err
+	return errSnmpHeader
 }
 
 func appendSnmpRecord(name string, header, row []string) error {

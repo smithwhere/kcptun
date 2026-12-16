@@ -11,15 +11,15 @@ import (
 )
 
 func TestDropSnmp(t *testing.T) {
-	stats := &Snmp{UDPRecvDrops: 17, PostQueueDrops: 29}
+	stats := &Snmp{UDPRecvDrops: 17, PostQueueDrops: 29, AcceptQueueDrops: 31, ClientSlotDrops: 34, ClientPendingDrops: 39}
 	header, values := stats.Header(), stats.ToSlice()
 	if len(header) != len(values) ||
-		!slices.Equal(header[len(header)-2:], []string{"UDPRecvDrops", "PostQueueDrops"}) ||
-		!slices.Equal(values[len(values)-2:], []string{"17", "29"}) {
+		!slices.Equal(header[len(header)-5:], []string{"UDPRecvDrops", "PostQueueDrops", "AcceptQueueDrops", "ClientSlotDrops", "ClientPendingDrops"}) ||
+		!slices.Equal(values[len(values)-5:], []string{"17", "29", "31", "34", "39"}) {
 		t.Fatalf("SNMP columns mismatch: %v = %v", header, values)
 	}
 	stats.Reset()
-	if snapshot := stats.Copy(); snapshot.UDPRecvDrops != 0 || snapshot.PostQueueDrops != 0 {
+	if snapshot := stats.Copy(); snapshot.UDPRecvDrops != 0 || snapshot.PostQueueDrops != 0 || snapshot.AcceptQueueDrops != 0 || snapshot.ClientSlotDrops != 0 || snapshot.ClientPendingDrops != 0 {
 		t.Fatal("drop counters did not reset")
 	}
 }
