@@ -95,6 +95,21 @@ func (prev *recvDropCounter) observe(oob []byte) {
 	}
 }
 
+// ReadBatch prepares every descriptor even for a single packet. Use a
+// smaller slice of the same slab for light traffic. Grow on a full read,
+// and leave hysteresis before shrinking a busy receive queue.
+const minReadBatch = batchSize / 4
+
+func nextReadBatch(n, width int) int {
+	if n == width {
+		return min(batchSize, 2*width)
+	}
+	if n <= width/4 {
+		return max(minReadBatch, width/2)
+	}
+	return width
+}
+
 // readLoop is the optimized version of readLoop for linux utilizing recvmmsg syscall
 func (s *UDPSession) readLoop() {
 	// default version
@@ -115,9 +130,11 @@ func (s *UDPSession) readLoop() {
 	}
 	msgs := newReadBatch(s.conn)
 	var drops recvDropCounter
+	width := minReadBatch
 
 	for {
-		count, err := s.platform.batchConn.ReadBatch(msgs, 0)
+		count, err := s.platform.batchConn.ReadBatch(msgs[:width], 0)
+		width = nextReadBatch(count, width)
 		if err != nil {
 			s.notifyReadError(errors.WithStack(err))
 			return
@@ -170,6 +187,7 @@ func (l *Listener) monitor() {
 	// x/net version
 	msgs := newReadBatch(l.conn)
 	var drops recvDropCounter
+	width := minReadBatch
 
 	handle := func(batch []ipv4.Message) {
 		for i := range batch {
@@ -181,7 +199,8 @@ func (l *Listener) monitor() {
 		}
 	}
 	for !l.monitorStopped() {
-		count, err := batchConn.ReadBatch(msgs, 0)
+		count, err := batchConn.ReadBatch(msgs[:width], 0)
+		width = nextReadBatch(count, width)
 		if err != nil {
 			l.notifyReadError(errors.WithStack(err))
 			return

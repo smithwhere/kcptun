@@ -11,8 +11,9 @@ import (
 // session to a manual rate must restore exact byte accounting in one step.
 type sendPacer struct {
 	*rate.Limiter
-	minCharge int
-	shared    *sharedPacer // shared burst cap for a small listener or client pool
+	minCharge   int
+	packetFloor int          // minimum pacing cost per UDP datagram on small FEC sockets
+	shared      *sharedPacer // shared burst cap for a small listener or client pool
 }
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
@@ -176,13 +177,24 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	if b.pacing == nil {
 		return 0
 	}
+	// Keep a long probe alive across the normal 30 ms budget reset.
+	// A late callback must be able to drain the deferred batch.
+	const shortWait = 12
 	elapsed := now - b.tick
-	if b.used == 0 || elapsed >= IKCP_RTO_NDL {
-		// Let the first pair through immediately. On longer paths, give
-		// delayed ACKs a fraction of an RTT to retire the rest of the batch.
+	if b.used == 0 || elapsed >= max(IKCP_RTO_NDL, 2*b.wait) {
+		// Retry two segments immediately. With two interleaved pairs
+		// outstanding, allow their replies up to one RTT before treating
+		// the rest as lost. Fast retries never enter this budget.
 		b.tick, b.used = now, 1
-		b.wait = min(12, uint32(max(0, srtt))/4)
+		b.wait = min(shortWait, uint32(max(0, srtt))/4)
+		if b.pacing.dataShards > 0 && flight >= 4*b.pacing.dataShards && srtt > 8 {
+			b.wait = min(48, uint32(srtt))
+		}
 		return 0
+	}
+	// Drop the extra wait if a cumulative ACK leaves less than a pair.
+	if b.wait > shortWait && flight < 2*b.pacing.dataShards {
+		b.wait = shortWait
 	}
 	if elapsed < b.wait {
 		if b.used >= 2 {
@@ -225,7 +237,9 @@ type sendControl struct {
 	lastRetry       uint32
 	retryRun        int
 	burstTicks      int
-	pairProbe       bool // clean ACK progress after earlier isolated retries
+	singleGaps      uint8 // distinct leading one-segment gaps, saturated at two
+	gapTicks        uint8 // expire reverse-path evidence after clean or idle samples
+	pairProbe       bool  // clean ACK progress after earlier isolated retries
 }
 
 // A run of ACK-driven retries spanning the parity budget suggests burst
@@ -243,6 +257,30 @@ func (a *sendControl) noteRetry(sn uint32) {
 	if a.retryRun >= max(2, a.parityShards) {
 		a.burstTicks = 16
 	}
+}
+
+// Observe each new gap only once. Inbound gaps are a hint for spaced
+// duplex writes. Dense traffic can still pair by cadence, and adjacent
+// retries on the sending path always take precedence.
+func (a *sendControl) noteGap(width uint32) {
+	switch {
+	case width >= uint32(max(3, a.parityShards)):
+		a.burstTicks = max(a.burstTicks, 4)
+		a.singleGaps, a.gapTicks = 0, 0
+	case width == 1:
+		a.singleGaps = min(2, a.singleGaps+1)
+		a.gapTicks = 8
+	}
+}
+
+func (a *sendControl) preferPair(k *KCP) bool {
+	if a.retryRun >= 2 || a.burstTicks > 0 {
+		return true
+	}
+	if a.singleGaps >= 2 {
+		return false
+	}
+	return k.ackRetries < 2 || a.pairProbe && !a.queueDrop && k.retransmits == a.retransmits
 }
 
 const minAutoRate = 1 << 20
@@ -309,10 +347,22 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 			// Reserve half the effective socket budget for bursts and control.
 			a.longWindow = uint32(min(1024, uint64(budget)/(2*a.wireBytes)))
 		}
-		if window && !a.unlimited && budget >= 128<<10 {
-			// Start with one extra client window. A busy duplex flight
-			// can probe further within the measured pacing budget.
-			a.longWindow = 256
+		if window && a.probeLimit > 0 {
+			// Kernel receive queues pay per datagram even for short ACKs.
+			// Reserve a packet slot on the smallest FEC sockets, and half
+			// an MTU for the next tier. Keep the byte and burst limits.
+			if budget >= 128<<10 {
+				a.longWindow = 256
+			}
+			if a.dataShards > 0 {
+				switch {
+				case budget < 128<<10:
+					a.longWindow = 128
+					p.packetFloor = min(mtuLimit, mtu+mtu/8)
+				case budget < 256<<10:
+					p.packetFloor = mtu / 2
+				}
+			}
 		}
 		if window && a.probeLimit > 0 && s.l != nil {
 			p.shared = s.l.pacing.peak(a.probeLimit, p.Burst())
@@ -342,15 +392,27 @@ func (a *sendControl) pacedFlight(rtt int32) uint32 {
 	return uint32(rate * uint64(min(rtt, 1000)) / (1000 * a.wireBytes))
 }
 
+// A stable, busy flight can use the extra headroom only at the
+// original rate, with no new retries or local queue drops.
+func (a *sendControl) cleanFlight(k *KCP) bool {
+	return !a.hadLoss && !a.queueDrop && a.speed == a.baseRate && k.minRTT > 8 &&
+		k.rx_srtt > 0 && k.rx_srtt <= k.minRTT+k.minRTT/4 &&
+		k.retransmits == a.retransmits && k.snd_buf.Len() >= int((k.snd_wnd+1)/2)
+}
+
+// With many ticks per RTT a clean ACK train can finish between samples.
+func (a *sendControl) longFECPath(k *KCP) bool {
+	return a.unlimited && a.dataShards > 0 && k.fecAckLimit > 0 && k.minRTT > int32(8*k.interval)
+}
+
 // Use the same ceiling for checking an early probe and applying growth.
 // A busy paced client can take one extra step after reaching 256 packets
 // if the peer is also interleaving and delivery is clean. Recheck the
 // evidence every sample, without changing the rate or burst bucket.
 func (a *sendControl) longLimit(k *KCP) uint32 {
 	limit := a.longWindow
-	if !a.unlimited && limit > a.maxWindow && k.minRTT > 8 {
-		if k.snd_wnd >= limit && k.interleavedFEC() && k.snd_buf.Len() >= int(k.snd_wnd/2) &&
-			k.rx_srtt <= k.minRTT+k.minRTT/4 && k.retransmits == a.retransmits {
+	if !a.unlimited && limit >= a.maxWindow && k.minRTT > 8 {
+		if k.snd_wnd >= limit && k.interleavedFEC() && a.cleanFlight(k) {
 			limit *= 2
 		}
 		limit = min(limit, a.pacedFlight(k.minRTT))
@@ -366,10 +428,15 @@ func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
 	current, rtt := k.snd_wnd, k.minRTT
 	// Beyond the role's normal limit require a full window of progress and
 	// peer credit. The KCP sender also applies the live peer window.
-	if a.pacer != nil && a.longWindow > a.maxWindow && a.speed == a.baseRate &&
+	if a.pacer != nil && a.longWindow >= a.maxWindow && a.speed == a.baseRate &&
 		rtt > 8 && current >= a.maxWindow && !a.hadLoss {
 		limit := a.longLimit(k)
 		if acked >= current && limit > current {
+			// Fill one additional window on a clean long path. The
+			// socket budget, peer credit and absolute ceiling still apply.
+			if a.longFECPath(k) && a.cleanFlight(k) && k.rx_srtt <= rtt+rtt/8 {
+				return min(3*current, limit)
+			}
 			return min(2*current, limit)
 		}
 		if limit >= current {
@@ -394,6 +461,11 @@ func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
 			return current
 		}
 		step = current
+		// Skip one startup step for a busy paced pair. The peer and
+		// paced flight estimate bound this even below the role limit.
+		if a.probeLimit > 0 && acked >= current && k.interleavedFEC() && a.cleanFlight(k) && k.rmt_wnd > 2*current {
+			step = min(k.rmt_wnd-current, 3*current)
+		}
 	} else if acked >= current {
 		step = max(step, current)
 	}
@@ -486,6 +558,12 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		!loss && k.retransmits == a.retransmits && k.rx_srtt > 8
 	a.hadLoss = loss
 	a.retryRun = 0
+	if a.gapTicks > 0 {
+		a.gapTicks--
+		if a.gapTicks == 0 {
+			a.singleGaps = 0
+		}
+	}
 	if a.burstTicks > 0 {
 		a.burstTicks--
 	}

@@ -608,6 +608,7 @@ func (kcp *KCP) parse_data(newseg segment) bool {
 // 'ackNoDelay' will trigger immediate ACK, but surely it will not be efficient in bandwidth
 func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 	snd_una := kcp.snd_una
+	hadGap := kcp.rcv_buf.Len() != 0
 	if len(data) < IKCP_OVERHEAD {
 		return -1
 	}
@@ -741,16 +742,25 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		}
 	}
 
-	// Start the grace period on the first out-of-order arrival, never
-	// on each timer tick. Only interleaved groups need the extra wait.
-	if kcp.rcv_buf.Len() == 0 || kcp.fecGap <= 1 || kcp.fecAckLimit == 0 || ackNoDelay {
+	// Anchor the wait to the first out-of-order arrival. A later
+	// packet behind the same hole must not restart an expired timer.
+	if kcp.rcv_buf.Len() == 0 || kcp.fecGap == 0 || kcp.fecAckLimit == 0 || ackNoDelay {
 		kcp.repairPending = false
-	} else if !kcp.repairPending && kcp.rx_srtt > 8 {
+	} else if !hadGap && kcp.rx_srtt > 8 {
+		if a := kcp.timeouts.pacing; a != nil && a.unlimited && pktType == IKCP_PACKET_REGULAR {
+			a.noteGap(kcp.rcv_buf.segments[0].sn - kcp.rcv_nxt)
+		}
 		kcp.repairStart, kcp.repairPending = currentMs(), true
 	}
 
 	// Determine if we need to flush data segments or acks
 	if flushSegments != 0 {
+		// A recovered cumulative ACK can also advance our own window.
+		// Release the repair immediately even on a busy small socket.
+		if pktType == IKCP_PACKET_FEC && kcp.fecAckLimit > 0 && kcp.rcv_buf.Len() == 0 && len(kcp.acklist) > 0 {
+			kcp.flush(IKCP_FLUSH_FULL)
+			return 0
+		}
 		// Advance queued data and act on fast ACKs without waiting for a tick.
 		kcp.flush(flushEvent)
 	} else if n := len(kcp.acklist); n > 0 {
@@ -847,6 +857,13 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	}
 	hold := (flushType != IKCP_FLUSH_FULL || grace > 0) && gap > 0 && gap < kcp.fecAckLimit &&
 		missing <= max(1, kcp.fecGap) && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+	// During duplex transfers an incidental write or UNA advance can
+	// flush one small ACK per packet. Coalesce at most three in-order
+	// ACKs. Explicit ACK flushes, repairs and the regular tick bypass it.
+	if flushType == flushEvent && gap == 0 && kcp.ackBatch > 0 && kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 &&
+		kcp.snd_buf.Len() >= kcp.ackBatch && len(kcp.acklist) < min(4, kcp.ackBatch) {
+		hold = true
+	}
 	if !hold {
 		kcp.repairPending = false
 		for i, ack := range kcp.acklist {

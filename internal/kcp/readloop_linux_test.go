@@ -145,3 +145,15 @@ func TestListenerReadAhead(t *testing.T) {
 		t.Fatalf("batches %d err %v", received, err)
 	}
 }
+
+func TestReadBatchWidth(t *testing.T) {
+	width := minReadBatch
+	for _, tc := range []struct{ read, want int }{
+		{0, 64}, {64, 128}, {33, 128}, {128, 256}, {256, 256}, {64, 128}, {32, 64}, {1, 64},
+	} {
+		width = nextReadBatch(tc.read, width)
+		if width != tc.want {
+			t.Fatalf("read %d: next batch %d want %d", tc.read, width, tc.want)
+		}
+	}
+}

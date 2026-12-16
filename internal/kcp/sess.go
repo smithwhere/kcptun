@@ -491,7 +491,7 @@ func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
 	if s.adaptive != nil && sndwnd > 0 {
 		s.adaptive.maxWindow = 0
-		if p := s.rateLimiter.Load(); p != nil && p.shared != nil {
+		if p := s.rateLimiter.Load(); p != nil && (p.shared != nil || p.packetFloor != 0) {
 			s.rateLimiter.Store(&sendPacer{Limiter: p.Limiter, minCharge: p.minCharge})
 		}
 		s.kcp.ackBatch = 0
@@ -795,15 +795,22 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 			}
 		}
 		batch := queue[:count]
-		bytesToSend := 0
+		bytesToSend, charge := 0, 0
 		for i := range batch {
-			bytesToSend += len(batch[i].Buffers[0])
+			n := len(batch[i].Buffers[0])
+			bytesToSend += n
+			if paced {
+				charge += max(n, limiter.packetFloor)
+			}
 		}
-		if paced && !s.waitForPacing(limiter.Limiter, limiter.cost(bytesToSend)) {
-			return
-		}
-		if paced && limiter.shared != nil && !s.waitForSharedPacing(limiter.shared, limiter.cost(bytesToSend)) {
-			return
+		if paced {
+			charge = limiter.cost(charge)
+			if !s.waitForPacing(limiter.Limiter, charge) {
+				return
+			}
+			if limiter.shared != nil && !s.waitForSharedPacing(limiter.shared, charge) {
+				return
+			}
 		}
 		s.tx(batch)
 		if paced && limiter.minCharge != 0 {
@@ -1004,11 +1011,7 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	if e, a := s.fecEncoder, s.adaptive; e != nil && a != nil && !req.oob {
 		req.interleave = a.pacer != nil && a.maxWindow != 0 && !s.ackNoDelay &&
 			s.kcp.interval <= IKCP_INTERVAL && s.kcp.rx_srtt > 8 && s.kcp.snd_buf.Len() >= 2*e.dataShards
-		// One isolated retry can be the first segment of a run split
-		// across ACKs. A confirmed burst spans feedback periods.
-		// A clean-period probe ends on the first new retry or drop.
-		req.preferPair = s.kcp.ackRetries < 2 || a.retryRun >= 2 || a.burstTicks > 0 ||
-			(a.pairProbe && !a.queueDrop && s.kcp.retransmits == a.retransmits)
+		req.preferPair = a.preferPair(s.kcp)
 	}
 	select {
 	case s.chPostProcessing <- req:
@@ -1162,10 +1165,10 @@ func (s *UDPSession) kcpInput(data []byte) {
 			defaultBufferPool.Put(r)
 		}
 
-		// On a small paced socket a complete window can arrive just
+		// On a paced socket or a long path a full window can arrive just
 		// after a timer tick. Probe before waking the writer, under the
 		// same lock and with the same loss and credit checks as update.
-		if a := k.timeouts.pacing; a != nil && a.probeLimit > 0 && k.snd_una != previousUNA &&
+		if a := k.timeouts.pacing; a != nil && (a.probeLimit > 0 || a.longFECPath(k)) && k.snd_una != previousUNA &&
 			!a.hadLoss && a.speed == a.baseRate && k.minRTT > 8 && k.snd_una-a.una >= k.snd_wnd &&
 			(k.snd_wnd < a.maxWindow || k.snd_wnd < a.longLimit(k)) {
 			s.adjustSend(time.Now())
