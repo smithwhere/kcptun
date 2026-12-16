@@ -97,6 +97,10 @@ type fecDecoder struct {
 	shardSet     map[uint32]*fecGroup
 	paws         uint32 // Protect Against Wrapped Sequence numbers
 
+	// Last two data positions determine the ACK policy.
+	lastData              uint32
+	interleaved, seenData bool
+
 	// Most recent group, including incomplete groups.
 	newestShardId uint32
 
@@ -135,6 +139,30 @@ func newFECDecoder(dataShards, parityShards int) *fecDecoder {
 	dec.decodeCache = make([][]byte, dec.shardSize)
 	dec.flagCache = make([]bool, dec.shardSize)
 	return dec
+}
+
+// Consecutive data shards switch between adjacent groups when
+// interleaved. A normal run restores the single-gap policy. Reordering
+// can at most change which ACKs wait until the next timer flush.
+func (dec *fecDecoder) ackGaps(id, window uint32) (int, uint32) {
+	// FEC wraps at the last whole group, before uint32 overflow.
+	delta := int64(id) - int64(dec.lastData)
+	if delta > int64(dec.paws/2) {
+		delta -= int64(dec.paws)
+	} else if delta < -int64(dec.paws/2) {
+		delta += int64(dec.paws)
+	}
+	size := int64(dec.shardSize)
+	if dec.seenData && size <= maxBatchSize/2 && (delta == size || delta == 1-size) {
+		dec.interleaved = true
+	} else if delta == 1 {
+		dec.interleaved = false
+	}
+	dec.lastData, dec.seenData = id, true
+	if dec.interleaved {
+		return min(32, 2*dec.dataShards, int(window/2)), uint32(2 * dec.parityShards)
+	}
+	return min(16, dec.dataShards, int(window/2)), 1
 }
 
 // decode a fec packet
@@ -179,6 +207,7 @@ func (dec *fecDecoder) decode(in fecPacket) (recovered [][]byte) {
 					shard.release()
 				}
 				clear(dec.shardSet)
+				dec.interleaved, dec.seenData = false, false
 				dec.newestShardId = 0
 				codec, err := reedsolomon.New(autoDS, autoPS)
 				if err != nil {
@@ -472,4 +501,62 @@ func (enc *fecEncoder) sealOOB(data []byte) {
 // skipParity skips the whole parity block by advancing the seqid
 func (enc *fecEncoder) skipParity() {
 	enc.next = (enc.next + uint32(enc.parityShards)) % enc.paws
+}
+
+// fecPair interleaves the data from two consecutive codewords, preserving
+// the order of the original KCP datagrams on the wire. Both groups
+// use ordinary FEC headers. Only the post-processing worker owns them.
+type fecPair struct {
+	second          *fecEncoder
+	left            int
+	pending, parity [][]byte
+}
+
+func (p *fecPair) takePending() [][]byte {
+	parity := p.pending
+	p.pending = nil
+	return parity
+}
+
+func (p *fecPair) encode(e *fecEncoder, b []byte, allow, more bool) [][]byte {
+	if p.left == 0 {
+		if !allow || e.shardCount != 0 || e.dataShards < 2 || e.shardSize > maxBatchSize/2 {
+			return e.encode(b, maxFECEncodeLatency)
+		}
+		if p.second == nil {
+			p.second = newFECEncoder(e.dataShards, e.parityShards, e.headerOffset)
+		}
+		// Reserve the next group, including wrap at the last full group.
+		p.second.next = (e.next + uint32(e.shardSize)) % e.paws
+		p.left = 2 * e.dataShards
+	}
+	// Finish both groups even if pacing or window settings change.
+	p.left--
+	if p.left%2 == 1 {
+		ecc := e.encode(b, maxFECEncodeLatency)
+		// Interleave parity too, but never wait for another write.
+		// An intervening OOB request also drains the pending parity.
+		if p.left == 1 && more {
+			p.pending = ecc
+			return nil
+		}
+		return ecc
+	}
+	ecc := p.second.encode(b, maxFECEncodeLatency)
+	if p.left != 0 {
+		return nil
+	}
+	e.next = p.second.next
+	if p.pending == nil {
+		return ecc
+	}
+	first := p.takePending()
+	if ecc == nil {
+		return first
+	}
+	p.parity = p.parity[:0]
+	for i := range first {
+		p.parity = append(p.parity, first[i], ecc[i])
+	}
+	return p.parity
 }

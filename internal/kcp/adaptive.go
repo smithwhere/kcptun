@@ -15,6 +15,51 @@ type sendPacer struct {
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
 
+// manualPacing estimates serialization time for unacknowledged data.
+// The post-processing worker charges the actual datagrams independently.
+type manualPacing struct {
+	rate         uint32
+	overhead     int
+	data, parity int
+}
+
+func (k *KCP) setManualPacing(p manualPacing) {
+	// A new rate invalidates any deadline extended under the old cap.
+	if k.manual.rate != 0 {
+		for seg := range k.snd_buf.ForEach {
+			if seg.acked == 0 && seg.xmit != 0 {
+				seg.resendts = seg.ts + seg.rto
+			}
+		}
+		k.scanValid = false
+	}
+	k.manual = p
+}
+
+// KCP timestamps precede the rate limiter. Budget for the occupied
+// flight and a similarly paced return path, plus one ACK interval.
+// Anchor the deadline to the original send even if more data arrives.
+func (k *KCP) pacedRTO() uint32 {
+	p := k.manual
+	var bytes uint64
+	count := 0
+	for seg := range k.snd_buf.ForEach {
+		if seg.acked == 0 {
+			count++
+			bytes += uint64(len(seg.data) + IKCP_OVERHEAD + p.overhead)
+		}
+	}
+	// A lone gap has no competing flight. Keep its normal loss timer.
+	if count < 2 || p.rate == 0 {
+		return 0
+	}
+	if p.parity != 0 {
+		bytes += bytes * uint64(p.parity) / uint64(p.data)
+	}
+	ms := (2000*bytes + uint64(p.rate) - 1) / uint64(p.rate)
+	return uint32(min(uint64(IKCP_RTO_MAX), ms+min(ms, uint64(k.interval))))
+}
+
 // timeoutBudget is local to one automatically paced window. A delayed
 // batch of ACKs can make the entire flight appear to expire at once.
 type timeoutBudget struct {
@@ -110,6 +155,7 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 		}
 	}
 	if pacing {
+		k.setManualPacing(manualPacing{})
 		// Start small sockets at roughly one buffer per 8 ms. A healthy
 		// socket of at least 1 MiB keeps its uncapped fast path. Use a
 		// finite starting point if that connection needs to back off.
@@ -120,6 +166,12 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 			a.probeLimit = 4 * a.baseRate
 		}
 		packets := min(maxBatchSize, max(1, budget/(6*mtuLimit)))
+		// At a 64 KiB budget the usual seven-packet bucket empties
+		// well before one timer wakeup at the healthy probe rate.
+		// Allow up to one initial window, capped at a quarter batch.
+		if window && a.probeLimit > 0 {
+			packets = max(packets, min(int(a.baseWindow), maxBatchSize/4))
+		}
 		a.pacer = rate.NewLimiter(a.limit(), packets*mtuLimit)
 		p := &sendPacer{Limiter: a.pacer}
 		if budget < 2*mtuLimit {
