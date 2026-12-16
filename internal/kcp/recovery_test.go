@@ -32,7 +32,7 @@ func fecPackets(t *testing.T, data, parity int) []fecPacket {
 
 func TestAdaptiveFECGap(t *testing.T) {
 	packets := fecPackets(t, 4, 2)
-	for _, tc := range []string{"repair", "timer", "gap limit", "immediate", "fixed pacing", "fixed window"} {
+	for _, tc := range []string{"repair", "timer", "gap limit", "burst", "immediate", "fixed pacing", "fixed window"} {
 		t.Run(tc, func(t *testing.T) {
 			var sent [][]byte
 			k := NewKCP(1, func(p []byte, n int) { sent = append(sent, bytes.Clone(p[:n])) })
@@ -40,6 +40,13 @@ func TestAdaptiveFECGap(t *testing.T) {
 			s := &UDPSession{kcp: k, fecDecoder: newFECDecoder(4, 2)}
 			s.EnableAdaptiveSend(128<<10, 1350, true, true)
 			switch tc {
+			case "burst":
+				s.kcpInput(packets[2])
+				k.flush(flushEvent)
+				if len(sent) != 1 || len(k.acklist) != 0 {
+					t.Fatal("delayed a multi-segment gap")
+				}
+				return
 			case "immediate":
 				s.SetACKNoDelay(true)
 			case "fixed pacing":
@@ -231,12 +238,17 @@ func TestResendScan(t *testing.T) {
 
 func TestAdaptiveFECACKClock(t *testing.T) {
 	packets := fecPackets(t, 10, 3)
-	for _, rtt := range []int32{8, 40} {
+	for _, tc := range []struct {
+		rtt    int32
+		budget int
+		want   int
+	}{{8, 1 << 20, 0}, {40, 1 << 20, 1}, {40, 128 << 10, 0}} {
 		acks := 0
 		k := NewKCP(1, func([]byte, int) { acks++ })
-		k.rx_srtt = rtt
+		k.rx_srtt = tc.rtt
 		s := &UDPSession{kcp: k, fecDecoder: newFECDecoder(10, 3)}
-		s.EnableAdaptiveSend(1<<20, 1350, true, true)
+		s.SetWindowSize(128, 512)
+		s.EnableAdaptiveSend(tc.budget, 1350, true, true)
 		for _, p := range packets[:7] {
 			s.kcpInput(p)
 		}
@@ -244,8 +256,8 @@ func TestAdaptiveFECACKClock(t *testing.T) {
 			t.Fatal("ACK sent before batch filled")
 		}
 		s.kcpInput(packets[7])
-		if (acks == 1) != (rtt > 8) {
-			t.Fatalf("RTT %d ms: %d ACKs", rtt, acks)
+		if acks != tc.want {
+			t.Fatalf("RTT %d ms, socket budget %d: %d ACKs", tc.rtt, tc.budget, acks)
 		}
 	}
 }
@@ -253,4 +265,67 @@ func TestAdaptiveFECACKClock(t *testing.T) {
 func TestTransmitQueueReuse(t *testing.T) {
 	// Reuse slots after several batches spill past maxBatchSize.
 	checkFECBatch(t, maxBatchSize/2, 4, 1, true)
+}
+
+func TestAdaptiveTimeoutBudget(t *testing.T) {
+	b := timeoutBudget{enabled: true}
+	for _, tick := range []uint32{math.MaxUint32, 0, 1} {
+		for i := range 5 {
+			if (b.delay(tick, 64, 0) == 0) != (i < 4) {
+				t.Fatalf("bad allowance at %d/%d", tick, i)
+			}
+		}
+	}
+	// Repeated callbacks cannot renew the allowance or move the deadline,
+	// even across clock wrap. After the wait, normal batches can resume.
+	b = timeoutBudget{enabled: true}
+	start := uint32(math.MaxUint32 - 4)
+	for _, tc := range []struct{ at, want uint32 }{{0, 0}, {1, 0}, {2, 8}, {9, 1}, {10, 0}, {10, 0}, {10, 1}, {11, 0}} {
+		if got := b.delay(start+tc.at, 32, 40); got != tc.want {
+			t.Fatalf("at %d: delay=%d, want %d", tc.at, got, tc.want)
+		}
+	}
+	k := NewKCP(1, func([]byte, int) {})
+	k.NoDelay(0, 30, 2, 1)
+	s := &UDPSession{kcp: k}
+	s.EnableAdaptiveSend(128<<10, 1350, true, true)
+	const burst = 2
+	if !k.timeouts.enabled {
+		t.Fatal("missing adaptive timeout budget")
+	}
+	send := func() { k.Send([]byte{1}) }
+	for range burst + 3 {
+		send()
+	}
+	k.flush(flushEvent)
+	for seg := range k.snd_buf.ForEach {
+		seg.resendts = currentMs() - 1
+	}
+	// A fast retry and new data behind the expired batch must still go.
+	k.snd_buf.at(burst + 2).fastack = 2
+	send()
+	if next := k.flush(IKCP_FLUSH_FULL); next != 1 || k.scanValid || k.retransmits != uint64(burst+1) || k.ackRetries != 1 {
+		t.Fatalf("next=%d valid=%v retries=%d ack=%d", next, k.scanValid, k.retransmits, k.ackRetries)
+	}
+	if k.snd_buf.at(burst).xmit != 1 || k.snd_buf.at(burst+3).xmit != 1 {
+		t.Fatal("wrong retry or stranded new data")
+	}
+	// One deferred segment is cumulatively acknowledged. Only the other
+	// should time out on the next scheduling slot.
+	k.parse_una(uint32(burst + 1))
+	k.shrink_buf()
+	k.timeouts.tick = currentMs() - 1
+	k.flush(flushEvent)
+	if k.retransmits != uint64(burst+2) || k.snd_buf.at(0).xmit != 2 {
+		t.Fatal("lost or duplicated a deferred retry")
+	}
+	s.SetRateLimit(0)
+	if k.timeouts.enabled {
+		t.Fatal("manual rate retained timeout budget")
+	}
+	s.EnableAdaptiveSend(128<<10, 1350, true, true)
+	s.SetWindowSize(16, 32)
+	if k.timeouts.enabled {
+		t.Fatal("manual window retained timeout budget")
+	}
 }

@@ -414,6 +414,7 @@ func (s *UDPSession) Close() error {
 			s.kcp.cwnd = 1
 			s.kcp.incr = s.kcp.mss
 		}
+		s.kcp.timeouts = timeoutBudget{} // no subsequent update after close
 		s.kcp.flush(IKCP_FLUSH_FULL)
 		close(s.die)
 		close(s.chPostProcessing)
@@ -488,6 +489,7 @@ func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	if s.adaptive != nil && sndwnd > 0 {
 		s.adaptive.maxWindow = 0
 		s.kcp.ackBatch = 0
+		s.kcp.timeouts = timeoutBudget{}
 		s.kcp.fecAckLimit = 0
 	}
 	s.kcp.WndSize(sndwnd, rcvwnd)
@@ -619,6 +621,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 	if s.adaptive != nil {
 		s.adaptive.pacer = nil
 		s.kcp.ackBatch = 0
+		s.kcp.timeouts = timeoutBudget{}
 		s.kcp.fecAckLimit = 0
 	}
 	s.rateLimiter.Store(&sendPacer{Limiter: limiter})

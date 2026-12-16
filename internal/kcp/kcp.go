@@ -263,6 +263,7 @@ type KCP struct {
 	// clean connection. Timers and close always scan the entire window.
 	scanAfter uint32
 	scanValid bool
+	timeouts  timeoutBudget
 
 	fecAckLimit int // maximum receive gap eligible for delayed ACKs, zero disables
 	acklist     []ackItem
@@ -741,8 +742,9 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		// Keep the peer moving when its window can fill before the next KCP tick.
 		repaired := pktType == IKCP_PACKET_FEC && kcp.fecAckLimit > 0 && kcp.rcv_buf.Len() == 0
 		// Beyond the short-path threshold used by adaptive send, avoid
-		// waiting for a full MTU of ACKs behind a repaired gap.
-		longPath := kcp.fecAckLimit > 0 && kcp.rx_srtt > 8 && n >= 8
+		// waiting for a full MTU of ACKs. Small sockets already have
+		// their own ACK clock.
+		longPath := kcp.fecAckLimit > 0 && kcp.ackBatch == 0 && kcp.rx_srtt > 8 && n >= 8
 		if ackNoDelay || repaired || longPath || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
 			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
@@ -793,12 +795,12 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		atomic.StoreUint64(&DefaultSnmp.RingBufferSndBuffer, uint64(kcp.snd_buf.Len()))
 	}()
 
-	// A small gap can close as soon as the parity packets arrive. Keep
-	// those ACKs for the normal cumulative filter. Data, UNA and probes
-	// still go out, and a timer, close or a full ACK packet always wins.
+	// A single missing segment can often be repaired by the next parity
+	// packet. Keep its ACKs for the cumulative filter. Do not wait for
+	// burst losses. Data, UNA, probes and timer flushes still go out.
 	gap := kcp.rcv_buf.Len()
 	hold := flushType != IKCP_FLUSH_FULL && gap > 0 && gap < kcp.fecAckLimit &&
-		kcp.rcv_buf.segments[0].sn != kcp.rcv_nxt && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
+		kcp.rcv_buf.segments[0].sn == kcp.rcv_nxt+1 && len(kcp.acklist) < int(kcp.mtu/IKCP_OVERHEAD)
 	if !hold {
 		for i, ack := range kcp.acklist {
 			makeSpace(IKCP_OVERHEAD)
@@ -932,6 +934,13 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				change++
 				earlyRetransSegs++
 			} else if _itimediff(current, segment.resendts) >= 0 { // RTO
+				if delay := kcp.timeouts.delay(since, n, kcp.rx_srtt); delay != 0 {
+					// Leave the deadline and all counters untouched. A new
+					// segment or ACK-driven retry later in the ring can still go.
+					kcp.scanValid = false
+					nextUpdate = min(nextUpdate, delay)
+					continue
+				}
 				needsend = true
 				if kcp.nodelay == 0 {
 					segment.rto += kcp.rx_rto
