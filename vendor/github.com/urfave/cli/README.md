@@ -13,8 +13,8 @@ applications in an expressive way.
 ## Usage Documentation
 
 Usage documentation for `v1` is available [at the docs
-site](https://cli.urfave.org/v1/getting-started/) or in-tree at
-[./docs/v1/manual.md](./docs/v1/manual.md)
+site](https://cli.urfave.org/v1/getting-started/) or in the
+[v1.22.17 manual](https://raw.githubusercontent.com/urfave/cli/v1.22.17/docs/v1/manual.md).
 
 ## Installation
 
@@ -24,7 +24,7 @@ Make sure you have a working Go environment. Go version 1.18+ is supported.
 
 cli is tested against multiple versions of Go on Linux, and against the latest released
 version of Go on OS X and Windows.  For full details, see
-[./.github/workflows/cli.yml](./.github/workflows/cli.yml).
+[the v1.22.17 workflow](https://raw.githubusercontent.com/urfave/cli/v1.22.17/.github/workflows/cli.yml).
 
 ### Build tags
 
