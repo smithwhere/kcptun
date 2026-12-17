@@ -179,6 +179,10 @@ jobs:
         run: |
           curl --fail --location --retry 3 -o go-freebsd.tar.gz https://go.dev/dl/go1.26.12.freebsd-amd64.tar.gz
           echo '4e2a73c377535e76c5ec9cb6c0f8876c702df77c71bd92572cd23e3104269403  go-freebsd.tar.gz' | sha256sum -c -
+      # The hosted image can still index QEMU packages that have been
+      # superseded and removed from the Ubuntu mirrors.
+      - name: Refresh host package index before installing QEMU
+        run: sudo apt-get -o Acquire::Retries=3 update
       - name: Build and run native socket and tunnel tests in FreeBSD
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
