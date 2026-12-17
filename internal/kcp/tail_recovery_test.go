@@ -100,6 +100,34 @@ func TestManualPacedTailAcrossTimeouts(t *testing.T) {
 	})
 }
 
+func TestManualPacedFECExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := NewKCP(1, func([]byte, int) {})
+		k.NoDelay(1, 10, 2, 1)
+		k.setManualPacing(manualPacing{rate: 256 << 10, data: 10, parity: 3})
+		k.rx_srtt, k.rx_rto = 300, 400
+		if k.pacedRepairWait(9) != 0 || k.pacedRepairWait(10) != 50 {
+			t.Fatal("unexpected repair allowance")
+		}
+		for range 10 {
+			k.Send([]byte{1})
+		}
+		k.flush(IKCP_FLUSH_FULL)
+		time.Sleep(400 * time.Millisecond)
+		k.rx_rto = 900
+		k.flush(IKCP_FLUSH_FULL)
+		seg := k.snd_buf.at(0)
+		if seg.resendts-seg.ts != 500 || seg.rto != 400 || seg.xmit != 1 {
+			t.Fatal("repair wait must be bounded by the original send")
+		}
+		time.Sleep(100 * time.Millisecond)
+		k.flush(IKCP_FLUSH_FULL)
+		if seg.xmit != 2 || seg.rto != 850 {
+			t.Fatal("repair wait changed the normal timeout backoff")
+		}
+	})
+}
+
 func TestRTTOnlyForFreshACK(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		k := NewKCP(1, func([]byte, int) {})

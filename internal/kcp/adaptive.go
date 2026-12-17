@@ -142,6 +142,18 @@ func (p manualPacing) delay(bytes uint64, interval uint32) uint32 {
 	return uint32(min(uint64(IKCP_RTO_MAX), ms+min(ms, uint64(interval))))
 }
 
+// A paced FEC sender can still have a codeword queued when its first
+// timer expires. Sample the current RTO without moving the time origin.
+// Keep the allowance bounded even if the rate or measured RTT is extreme.
+func (k *KCP) pacedRepairWait(flight int) uint32 {
+	p := &k.manual
+	if p.parity == 0 || flight < p.data || k.rx_srtt <= 8 {
+		return 0
+	}
+	group := p.delay(uint64(p.data)*uint64(k.mtu), k.interval) / 2
+	return min(50, uint32(k.rx_srtt)/4, group)
+}
+
 // A cumulative ACK may leave several tail losses on a much larger
 // flight's deadline. Recompute only after at least half the slots retire,
 // so a sequence of single ACKs takes linear work as the flight drains.
@@ -174,6 +186,11 @@ func (k *KCP) trimPacedTail(retired int) {
 		wait := drain
 		if p.parity != 0 || seg.xmit > 1 {
 			wait = max(seg.rto, roundTrip)
+			// At a sustained rate the first RTT can be much shorter
+			// than the current one. Keep one measured RTT for repair.
+			if p.parity != 0 && k.snd_buf.Len() > n && k.rx_srtt > 0 {
+				wait = max(wait, uint32(k.rx_srtt))
+			}
 		}
 		if deadline := now + wait; _itimediff(seg.resendts, deadline) > 0 {
 			seg.resendts = deadline

@@ -770,13 +770,20 @@ the estimated time to send outstanding data and receive acknowledgments
 from a similarly paced peer. This estimate includes framing and average
 parity overhead. It is capped at 60 seconds from the last transmission.
 It can delay timeout recovery for a real loss under a low rate cap.
+With FEC, at least one group in flight and a smoothed RTT above 8 ms,
+the first expiry can also use the current RTO and one group's estimated
+send time. The allowance is limited to a quarter of the smoothed RTT
+and 50 ms. This recheck adds at most 100 ms to the original base RTO.
+The larger serialization estimate above still applies.
+
 When cumulative ACKs retire half of a previously extended flight, the
 sender rechecks the remaining bytes separately from later writes. On
 the first transmission without FEC it allows one more outbound drain
 and an ACK interval. With parity or on a retry it allows the longer of
-a paced round trip and the current RTO. These checks only shorten an
-extended deadline. Duplicate ACKs and later writes cannot postpone a
-shortened deadline.
+a paced round trip and the segment's RTO. When later writes are queued,
+an FEC sender also allows one smoothed RTT for repair. These checks only
+shorten an extended deadline. Duplicate ACKs and later writes cannot
+postpone a shortened deadline.
 ACK-driven retries remain available. Setting the rate to zero clears
 any extended deadlines.
 

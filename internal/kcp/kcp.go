@@ -1033,7 +1033,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		}
 		since := current
 		kcp.scanValid = true
-		var paced uint32
+		var paced, repairWait uint32
 		checkPacing := true
 		var initialRTO uint32
 		for i, n := start, kcp.snd_buf.Len(); i < n; i++ {
@@ -1070,9 +1070,16 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				if kcp.manual.rate != 0 && !segment.trimmed {
 					if checkPacing {
 						paced = kcp.pacedRTO()
+						if paced != 0 {
+							repairWait = kcp.pacedRepairWait(n)
+						}
 						checkPacing = false
 					}
 					delay = paced
+					if repairWait != 0 && segment.xmit == 1 {
+						limit := min(IKCP_RTO_MAX, segment.rto+100)
+						delay = max(delay, min(limit, max(kcp.rx_rto, segment.rto)+repairWait))
+					}
 				}
 				if delay > 0 && _itimediff(segment.ts+delay, current) > 0 {
 					if p := &kcp.manual; p.rate != 0 {
