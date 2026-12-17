@@ -369,6 +369,9 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 
 			waitsnd = s.kcp.WaitSnd()
 			if waitsnd >= int(s.kcp.snd_wnd) || !s.writeDelay {
+				if a := s.kcp.timeouts.pacing; a != nil && a.smallFEC {
+					a.probeBulkWrite(s.kcp)
+				}
 				// put the packets on wire immediately if the inflight window is full
 				// or if we've specified write no delay(NO merging of outgoing bytes)
 				// we don't have to wait until the periodical update() procedure uncorks.
@@ -535,6 +538,7 @@ func (s *UDPSession) SetWriteDelay(delay bool) {
 func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
 	if s.adaptive != nil && sndwnd > 0 {
+		s.adaptive.endBulkProbe(time.Now())
 		s.adaptive.maxWindow = 0
 		if p := s.rateLimiter.Load(); p != nil && (p.shared != nil || p.packetFloor != 0) {
 			s.rateLimiter.Store(&sendPacer{Limiter: p.Limiter, minCharge: p.minCharge})
@@ -670,6 +674,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 
 	s.mu.Lock()
 	if s.adaptive != nil {
+		s.adaptive.endBulkProbe(time.Now())
 		s.adaptive.pacer = nil
 		s.kcp.ackBatch = 0
 		s.kcp.resetTimeoutBudget()

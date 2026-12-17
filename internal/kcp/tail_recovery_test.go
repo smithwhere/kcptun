@@ -132,8 +132,12 @@ func TestManualPacedTailBurstCredit(t *testing.T) {
 					k.Send(make([]byte, 1000))
 				}
 				k.flush(IKCP_FLUSH_FULL)
+				// The worker is still busy at the first timeout. Only the
+				// subsequent cumulative ACK may shorten this deadline.
+				s.chPostProcessing <- sendRequest{}
 				time.Sleep(200 * time.Millisecond)
 				k.flush(IKCP_FLUSH_FULL)
+				<-s.chPostProcessing
 				time.Sleep(50 * time.Millisecond)
 				limiter := s.rateLimiter.Load()
 				switch tc.name {
@@ -186,6 +190,119 @@ func TestManualPacedTailBurstCredit(t *testing.T) {
 				k.flush(IKCP_FLUSH_FULL)
 				if k.retransmits != uint64(tc.tail) {
 					t.Fatalf("retransmissions=%d, want %d", k.retransmits, tc.tail)
+				}
+			})
+		})
+	}
+}
+
+func TestManualInitialTailProbes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want uint64
+	}{
+		{"burst", 2},
+		{"fundedRefill", 2},
+		{"unfundedRefill", 0},
+		{"smallFlight", 0},
+		{"shortTail", 0},
+		{"emptyTail", 0},
+		{"congestionControl", 0},
+		{"queueFull", 0},
+		{"noCredit", 0},
+		{"closedWindow", 0},
+		{"selectiveACK", 0},
+		{"priorRTT", 0},
+		{"fec", 0},
+		{"highRate", 0},
+		{"spaced", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k := NewKCP(1, func([]byte, int) {})
+				k.NoDelay(1, 10, 2, 1)
+				k.SetMtu(1024)
+				s := &UDPSession{kcp: k, chPostProcessing: make(chan sendRequest, 1)}
+				if tc.name == "fec" {
+					s.fecEncoder = newFECEncoder(10, 3, 0)
+				}
+				s.SetRateLimit(16384)
+				if tc.name == "highRate" {
+					s.SetRateLimit(128 << 10)
+				}
+				count := 32
+				switch tc.name {
+				case "smallFlight":
+					count = 15
+				case "fundedRefill":
+					count = 36
+				case "unfundedRefill":
+					count = 64
+				case "congestionControl":
+					k.NoDelay(1, 10, 2, 0)
+					k.cwnd = 32
+				}
+				start := time.Now()
+				for i := range count {
+					if tc.name == "spaced" && i == 30 {
+						k.flush(IKCP_FLUSH_FULL)
+						time.Sleep(11 * time.Millisecond)
+					}
+					k.Send(make([]byte, 1000))
+				}
+				k.flush(IKCP_FLUSH_FULL)
+				limiter := s.rateLimiter.Load()
+				time.Sleep(time.Until(start.Add(199 * time.Millisecond)))
+				switch tc.name {
+				case "shortTail", "emptyTail":
+					seg := k.snd_buf.at(31)
+					if tc.name == "shortTail" {
+						seg.data = seg.data[:100]
+					} else {
+						seg.data = seg.data[:0]
+					}
+				case "fundedRefill", "unfundedRefill":
+					if k.snd_queue.Len() != count-32 || !limiter.AllowN(time.Now(), 32*1024) {
+						t.Fatal("expected a charged startup burst and a pending refill")
+					}
+				case "queueFull":
+					s.chPostProcessing <- sendRequest{}
+				case "noCredit":
+					if !limiter.AllowN(time.Now(), limiter.Burst()) {
+						t.Fatal("failed to drain bucket")
+					}
+				case "closedWindow":
+					k.rmt_wnd = 0
+				case "selectiveACK":
+					k.parse_ack(31)
+				case "priorRTT":
+					k.update_ack(135)
+				}
+				k.flush(IKCP_FLUSH_FULL)
+				if k.retransmits != 0 {
+					t.Fatal("retried before the base RTO")
+				}
+				time.Sleep(time.Millisecond)
+				before := limiter.Tokens()
+				k.flush(IKCP_FLUSH_FULL)
+				if k.retransmits != tc.want || limiter.Tokens() != before {
+					t.Fatalf("retries=%d, want %d without reserving tokens", k.retransmits, tc.want)
+				}
+				if tc.want > 0 {
+					for i := range 32 {
+						seg := k.snd_buf.at(i)
+						if i < 30 && seg.xmit != 1 || i >= 30 && (seg.xmit != 2 || seg.rto <= 200) {
+							t.Fatalf("segment %d xmit=%d rto=%d", i, seg.xmit, seg.rto)
+						}
+					}
+					time.Sleep(50 * time.Millisecond)
+					k.parse_una(30)
+					k.shrink_buf()
+					k.parse_una(30)
+					k.flush(IKCP_FLUSH_FULL)
+					if k.retransmits != 2 {
+						t.Fatal("delayed ACK triggered a second tail probe")
+					}
 				}
 			})
 		})

@@ -465,6 +465,15 @@ ACK for the last small write from stalling a new transfer. Peer credit,
 a minimum RTT above 8 ms and the same stable RTT and pacing limits apply.
 Local queue drops and recent backoff still prevent the early probe.
 
+With 64 KiB to below 128 KiB and both controls automatic, an FEC session
+can also use recent ACKs from short writes. Once the peer has acknowledged
+at least 16 segments and one initial window, a write filling that window
+can admit up to eight initial windows. One paced RTT at the original rate,
+peer credit and the role limit bound the result. This requires delayed
+FEC ACKs, a minimum RTT above 8 ms, a smoothed RTT within 25% of that
+minimum, and no new retries, local queue drops or recent backoff.
+The write itself changes neither the pacing rate nor burst size.
+
 At 128 KiB to below 1 MiB, a busy client can skip the intermediate
 256-packet step and grow up to threefold. This requires the same clean
 interleaved traffic, at least three quarters of the window still in
@@ -497,6 +506,13 @@ value. A probe raises neither the burst size nor the rate used to estimate
 the flight window. With the same ACK and RTT evidence, an uncapped socket
 using both automatic controls can try up to twice its initial window,
 within the role's default window. Manual rates remain fixed.
+
+On the 64 to below 128 KiB FEC tier, a full clean window of ACKs with
+at least three quarters of the window still outstanding can also try
+twice the starting rate for one feedback interval, capped at 16 MiB/s.
+The same stable RTT and peer credit checks apply. The packet charges,
+shared peak and burst size stay unchanged. An idle or held sample ends
+the probe, as does an explicit rate or send window.
 
 With both controls automatic and at least 1 MiB of socket budget, a busy
 path with a minimum RTT above 8 ms can grow past the initial client limit.
@@ -679,11 +695,19 @@ budget and a smoothed RTT above 8 ms gives two probes half a smoothed
 RTT (up to 24 ms) for 32 or more segments in flight. At 64 or more
 segments, at the original rate and without recent backoff, it sends
 one probe immediately and a second after one smoothed
-RTT (up to 32 ms). The remaining timeouts can wait up to 64 ms in total
-before draining in batches. This avoids repeating a whole flight while
-delayed cumulative ACKs arrive, at the cost of a longer wait for other
-real losses without ACK progress. Fewer than four remaining segments
-shorten the staggered wait. ACK-driven retries bypass it.
+RTT (up to 32 ms). One isolated timeout with 1 to 15 ACKs that held
+both limits can keep this schedule for the next transfer. A local queue
+drop, repeated loss or rate recovery keeps the shorter schedule.
+
+After the two probes (up to 64 ms), the first retry batches are spaced
+16 ms apart. New cumulative ACK progress can defer the next batch by
+one slot. Duplicate or selective ACKs cannot extend the wait. This
+slower phase lasts at most eight smoothed RTTs, capped at 192 ms from
+the end of the probe period. Then the usual drain resumes, even if ACKs
+keep trickling in. Fewer than four remaining segments shorten the wait.
+This limits duplicate traffic when the return path stalls. Additional
+real losses without feedback can take longer to recover. ACK-driven
+retries bypass the timer budget.
 On these sockets or on
 paced FEC sockets with 64 KiB to below 1 MiB, a busy first transmission
 with at least 16 segments in flight can get up to 16 ms more than its
@@ -788,6 +812,14 @@ the first expiry can also use the current RTO and one group's estimated
 send time. The allowance is limited to a quarter of the smoothed RTT
 and 50 ms. This recheck adds at most 100 ms to the original base RTO.
 The larger serialization estimate above still applies.
+
+Before the first ACK, a compact manually paced burst of at least 16
+segments can probe its final two segments at their original timeouts.
+This requires no FEC or KCP congestion control, a peer window covering
+the flight, an empty output queue and enough burst credit. Both tail
+segments must carry at least half an MSS and their paced round trip
+must exceed the base RTO. When only the ACKs are late, this can send
+two extra datagrams. Both still pass through the normal rate limiter.
 
 When cumulative ACKs retire half of a previously extended flight, the
 sender rechecks the remaining bytes separately from later writes. On

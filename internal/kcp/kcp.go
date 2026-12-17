@@ -1076,6 +1076,9 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 						paced = kcp.pacedRTO()
 						if paced != 0 {
 							repairWait = kcp.pacedRepairWait(n)
+							if i == 0 && paced > segment.rto {
+								kcp.probeInitialTail(n)
+							}
 						}
 						checkPacing = false
 					}

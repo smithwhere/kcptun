@@ -179,6 +179,32 @@ func (k *KCP) burstTailWait(n int, bytes uint64, drain uint32) uint32 {
 	return drain
 }
 
+// Before the first ACK a long reverse path is indistinguishable from
+// tail loss. On a slow, burst-funded startup let at most two probes use
+// the base timeout. Keep the rest of the window on its paced deadline.
+func (k *KCP) probeInitialTail(n int) {
+	p := &k.manual
+	// Leave congestion-controlled windows to normal loss handling and
+	// keep speculative retries to at most one eighth of the flight.
+	if p.parity != 0 || p.remaining != 0 || p.limiter == nil || n < 16 ||
+		k.nocwnd == 0 || k.rmt_wnd < uint32(n) ||
+		k.snd_una != 0 || k.retransmits != 0 || k.minRTT >= 0 || k.rx_srtt != 0 {
+		return
+	}
+	// Require a compact batch with substantial data in both tail
+	// packets. Tiny messages need no speculative retransmission.
+	a, b := k.snd_buf.at(n-2), k.snd_buf.at(n-1)
+	if a.xmit != 1 || b.xmit != 1 || a.acked != 0 || b.acked != 0 ||
+		min(len(a.data), len(b.data)) < max(1, int(k.mss)/2) ||
+		b.ts-k.snd_buf.at(n-3).ts > k.interval || b.ts-k.snd_buf.at(0).ts > k.rx_rto/4 {
+		return
+	}
+	bytes := uint64(len(a.data) + len(b.data) + 2*(IKCP_OVERHEAD+p.overhead))
+	if p.delay(bytes, k.interval) > k.rx_rto && k.burstTailWait(2, bytes, k.rx_rto) < k.rx_rto {
+		a.trimmed, b.trimmed = true, true
+	}
+}
+
 // A cumulative ACK can expose a pair before the base timeout. If
 // both first sends still have the full reordering allowance left,
 // refilling the window must not defer that timeout.
@@ -258,6 +284,30 @@ type timeoutBudget struct {
 	wait      uint32
 	remaining int // slots until cumulative ACKs retire the probed flight
 	probes    int
+	plainLeft int    // previous cumulative-ACK position in a staggered plain flight
+	plainEnd  uint32 // absolute bound on the slower retry cadence
+	plainNext uint32 // next batch when no ACKs arrive
+}
+
+// A delayed return path can queue multiple windows of ACKs. After the
+// probes, space the first retry batches and pause for one more slot when
+// cumulative ACKs advance. The end is fixed at probe start, even if the
+// window refills or a single ACK trickles in on every tick.
+const plainRetrySlot = 16
+
+func (b *timeoutBudget) plainDelay(now uint32) uint32 {
+	if b.remaining < 4 || _itimediff(now, b.plainEnd) >= 0 {
+		b.plainLeft = 0
+		return 0
+	}
+	if b.remaining < b.plainLeft {
+		b.plainLeft = b.remaining
+		b.plainNext = now + plainRetrySlot
+	}
+	if _itimediff(b.plainNext, now) > 0 {
+		return min(b.plainNext-now, b.plainEnd-now)
+	}
+	return 0
 }
 
 func (k *KCP) resetTimeoutBudget() {
@@ -331,7 +381,9 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	// A late callback must be able to drain the deferred batch.
 	const shortWait = 12
 	elapsed := now - b.tick
-	if b.used == 0 || (b.remaining == 0 || b.wait == 0) && elapsed >= max(IKCP_RTO_NDL, 2*b.wait) {
+	// Never rearm the staggered plain probes for the same flight.
+	plain := b.probes == 1 && b.pacing.dataShards == 0
+	if b.used == 0 || (b.remaining == 0 || b.wait == 0 && !plain) && elapsed >= max(IKCP_RTO_NDL, 2*b.wait) {
 		// Retry up to two segments immediately. With enough FEC groups
 		// outstanding, allow their replies up to one RTT before treating
 		// the rest as lost. Fast retries never enter this budget.
@@ -344,9 +396,14 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 		// shorter retry schedule during loss or rate recovery.
 		if b.pacing.unlimited && b.pacing.dataShards == 0 && flight >= 32 && srtt > 8 {
 			b.wait = min(24, uint32(srtt)/2)
-			if flight >= 64 && !b.pacing.hadLoss && b.pacing.speed == b.pacing.baseRate {
+			a := b.pacing
+			if flight >= 64 && (!a.hadLoss || a.plainHold) && !a.queueDrop && a.speed == a.baseRate {
 				b.probes = 1
 				b.wait = 2 * min(32, uint32(srtt))
+				b.plainLeft = flight
+				b.plainNext = now + b.wait
+				// Up to eight more RTTs, capped at twelve retry slots.
+				b.plainEnd = b.plainNext + min(12*plainRetrySlot, 4*b.wait)
 			}
 			b.remaining = flight
 		}
@@ -395,6 +452,11 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 		b.used++
 		return 0
 	}
+	if b.plainLeft > 0 {
+		if delay := b.plainDelay(now); delay != 0 {
+			return delay
+		}
+	}
 	if elapsed != 0 {
 		b.tick, b.used, b.wait = now, 0, 0
 	}
@@ -404,10 +466,16 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	if b.remaining > 0 && (b.pacing.dataShards > 0 || b.probes == 1) {
 		slots = 32
 	}
-	if b.used >= max(2, (flight+slots-1)/slots) {
+	limit := max(2, (flight+slots-1)/slots)
+	if b.used >= limit {
 		return 1
 	}
 	b.used++
+	if b.plainLeft > 0 && b.used == limit {
+		// Subsequent segments see the full delay immediately instead
+		// of asking the scheduler to scan the window again in 1 ms.
+		b.plainNext = now + plainRetrySlot
+	}
 	return 0
 }
 
@@ -427,8 +495,11 @@ type sendControl struct {
 	pacer           *rate.Limiter // nil when the user selected a rate (including zero)
 	speed, baseRate uint32
 	probeLimit      uint32 // zero for sockets outside the bounded probe range
+	smallFEC        bool   // automatic FEC with a 64 to <128 KiB socket budget
+	bulkProbe       bool   // temporary rate increase after a clean busy window
 	unlimited       bool
 	hadLoss         bool
+	plainHold       bool // one timed-out short write without a rate or window cut
 	dataShards      int
 	parityShards    int
 	lastRetry       uint32
@@ -574,6 +645,7 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 			if a.dataShards > 0 {
 				switch {
 				case budget < 128<<10:
+					a.smallFEC = true
 					a.longWindow = 128
 					p.packetFloor = min(mtuLimit, mtu+mtu/8)
 				case budget < 256<<10:
@@ -610,12 +682,37 @@ func (a *sendControl) pacedFlight(rtt int32) uint32 {
 	return uint32(rate * uint64(min(rtt, 1000)) / (1000 * a.wireBytes))
 }
 
-// Check demand and RTT independently from the retry budget. Most
-// growth probes require a completely clean flight.
-func (a *sendControl) stableFlight(k *KCP) bool {
+// ACKs for earlier short writes can establish a stable RTT before
+// the first bulk write. Only use samples from this feedback period.
+func (a *sendControl) steadyPath(k *KCP) bool {
 	return !a.hadLoss && !a.queueDrop && a.speed == a.baseRate && k.minRTT > 8 &&
-		k.rx_srtt > 0 && k.rx_srtt <= k.minRTT+k.minRTT/4 &&
-		k.snd_buf.Len() >= int((k.snd_wnd+1)/2)
+		k.rx_srtt > 0 && k.rx_srtt <= k.minRTT+k.minRTT/4
+}
+
+// A busy write can fill a 16-segment window before parity and the
+// corresponding ACKs return. Admit up to one paced RTT immediately
+// on a warm connection. The rate and the burst stay unchanged.
+func (a *sendControl) probeBulkWrite(k *KCP) {
+	if !a.smallFEC || k.timeouts.pacing != a || k.fecAckLimit == 0 ||
+		k.snd_wnd != a.baseWindow || k.WaitSnd() < int(k.snd_wnd) ||
+		k.rmt_wnd <= k.snd_wnd || k.snd_una < max(16, a.baseWindow) ||
+		k.retransmits != a.retransmits || !a.steadyPath(k) {
+		return
+	}
+	limit := min(a.maxWindow, k.rmt_wnd, 8*a.baseWindow, a.pacedFlight(k.minRTT))
+	k.snd_wnd = max(k.snd_wnd, limit)
+}
+
+func (a *sendControl) endBulkProbe(now time.Time) {
+	if a.bulkProbe {
+		a.bulkProbe = false
+		a.speed = a.baseRate
+		a.pacer.SetLimitAt(now, a.limit())
+	}
+}
+
+func (a *sendControl) stableFlight(k *KCP) bool {
+	return a.steadyPath(k) && k.snd_buf.Len() >= int((k.snd_wnd+1)/2)
 }
 
 func (a *sendControl) cleanFlight(k *KCP) bool {
@@ -883,6 +980,17 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	// A hold, an idle period or a local queue drop is not evidence.
 	a.pairProbe = a.dataShards > 0 && acked >= uint32(2*a.dataShards) &&
 		!loss && k.retransmits == a.retransmits && k.rx_srtt > 8
+	// After a full clean window, a busy small FEC socket may try
+	// the rate of the next tier for one feedback period. Estimate
+	// the flight from the original rate and keep the same bucket.
+	smallProbe := a.smallFEC && k.timeouts.pacing == a && k.fecAckLimit > 0 &&
+		k.rmt_wnd > k.snd_wnd && busy && k.snd_buf.Len() >= int(k.snd_wnd-k.snd_wnd/4) &&
+		a.cleanFlight(k)
+	// One delayed ACK for an interactive write can overlap the next
+	// transfer. Keep the staggered schedule for that transfer alone,
+	// without enabling a growth probe during the cooldown.
+	a.plainHold = feedback == sendHold && a.uncappedPlain(k) && !a.hadLoss &&
+		acked > 0 && acked < 16 && k.retransmits-a.retransmits == 1 && k.ackRetries == a.ackRetries
 	a.hadLoss = loss
 	a.promptACKs = 0
 	if a.tailTicks > 0 {
@@ -902,6 +1010,7 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	a.ackRetries = k.ackRetries
 	a.queueDrop, a.retransmits, a.una = false, k.retransmits, k.snd_una
 	if feedback == sendHold || (!loss && acked == 0) {
+		a.endBulkProbe(now)
 		return
 	}
 	if a.maxWindow > 0 {
@@ -913,6 +1022,7 @@ func (s *UDPSession) adjustSend(now time.Time) {
 	}
 	if a.pacer != nil {
 		prev := a.speed
+		a.bulkProbe = smallProbe
 		switch {
 		case loss:
 			a.speed = max(minAutoRate, a.speed/2)
@@ -922,6 +1032,8 @@ func (s *UDPSession) adjustSend(now time.Time) {
 				step = max(step, a.speed)
 			}
 			a.speed = min(a.baseRate, a.speed+step)
+		case smallProbe:
+			a.speed = min(16<<20, 2*a.baseRate)
 		case fast && a.probeLimit > 0:
 			a.speed = min(a.probeLimit, 2*a.speed)
 		default:
