@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	kcp "github.com/smithwhere/kcptun/internal/kcp"
 	"io"
 	"net"
 	"sync"
@@ -12,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/smithwhere/kcptun/internal/kcp"
 	"github.com/smithwhere/kcptun/internal/smux"
 )
 
@@ -199,34 +199,45 @@ func TestPrewarmRecoversWhenServerStartsLate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lis.Close()
+	deadline := time.Now().Add(4 * time.Second)
+	lis.SetReadDeadline(deadline)
 	accepted := make(chan error, 1)
-	go func() {
+	receive := func() error {
 		conn, err := lis.AcceptKCP()
 		if err != nil {
-			accepted <- err
-			return
+			return err
 		}
 		sess, err := smux.Server(conn, cfg)
 		if err != nil {
 			conn.Close()
-			accepted <- err
-			return
+			return err
 		}
 		defer sess.Close()
 		stream, err := sess.AcceptStream()
 		if err != nil {
-			accepted <- err
-			return
+			return err
 		}
 		defer stream.Close()
+		stream.SetReadDeadline(deadline)
 		var b [1]byte
 		_, err = io.ReadFull(stream, b[:])
 		if err == nil && b[0] != 42 {
 			err = errors.New("unexpected payload")
 		}
-		accepted <- err
+		return err
+	}
+	go func() {
+		// A delayed keepalive from a pre-listen dial can arrive before
+		// its replacement. Accept the next warm session only if this one
+		// expired without a stream. Keep the original overall deadline.
+		for {
+			err := receive()
+			if !errors.Is(err, smux.ErrIdleTimeout) {
+				accepted <- err
+				return
+			}
+		}
 	}()
-	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		locks[0].Lock()
 		s := slots[0].session
