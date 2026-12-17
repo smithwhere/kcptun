@@ -162,6 +162,39 @@ func TestParseJSONConfigRejectsInvalidUTF8(t *testing.T) {
 	}
 }
 
+func TestConfigUnicodeEscapes(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	for _, parse := range []func(any, string) error{ParseJSONConfig, ParseStartupConfig} {
+		for _, input := range []string{
+			`{"mtu":1400,"key":"private\ud800"}`,
+			`{"key":"private\uDFFF"}`,
+			`{"key":"\ud800\ud800"}`,
+			`{"key":"\ud800\\udc00"}`,
+			`{"key":"\\\ud800"}`,
+			`{"\ud800":"\udc00"}`,
+			`{"key":"\uD800\uDC00\uDC00"}`,
+		} {
+			if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := BaseConfig{MTU: 1350}
+			err := parse(&cfg, path)
+			if err == nil || !strings.Contains(err.Error(), "unpaired UTF-16 surrogate") ||
+				strings.Contains(err.Error(), "private") || cfg != (BaseConfig{MTU: 1350}) {
+				t.Fatalf("bad escape handled incorrectly: %s, error %v", input, err)
+			}
+		}
+		const valid = `{"\u006bey":"\\ud800\uD800\udc00\udbff\uDFFF\uFFFD\u4E2D"}`
+		if err := os.WriteFile(path, []byte(valid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg BaseConfig
+		if err := parse(&cfg, path); err != nil || cfg.Key != "\\ud800\U00010000\U0010ffff\ufffd中" {
+			t.Fatalf("valid escape sequence changed: %q, %v", cfg.Key, err)
+		}
+	}
+}
+
 func TestParseJSONConfigPreservesUnicodeAndDefaults(t *testing.T) {
 	path := t.TempDir() + "/config.json"
 	key := strings.Repeat("测试🔑", 1024) + "\ufffd"

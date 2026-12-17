@@ -29,8 +29,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -149,6 +151,33 @@ func (c *BaseConfig) recordSendOptions(window, rate bool) {
 	c.ManualRate = c.ManualRate || rate
 }
 
+// encoding/json checks escape syntax before calling UnmarshalJSON, but it
+// replaces unpaired UTF-16 escapes. Check them before decoding any fields.
+func validateSurrogates(data []byte) error {
+	unit := func(i int) rune {
+		if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+			return -1
+		}
+		n, _ := strconv.ParseUint(string(data[i+2:i+6]), 16, 16)
+		return rune(n)
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		high := unit(i)
+		if !utf16.IsSurrogate(high) {
+			i++ // Skip the escaped byte, including a literal backslash.
+			continue
+		}
+		if utf16.DecodeRune(high, unit(i+6)) == utf8.RuneError {
+			return fmt.Errorf("invalid JSON config: unpaired UTF-16 surrogate at byte %d", i+1)
+		}
+		i += 11 // Skip both six-byte escapes.
+	}
+	return nil
+}
+
 // Check the decoder's raw value before encoding/json can silently replace
 // invalid bytes in a key or accept null while leaving all defaults in place.
 type configObject struct {
@@ -162,6 +191,9 @@ func (c configObject) UnmarshalJSON(data []byte) error {
 	}
 	if !utf8.Valid(data) {
 		return fmt.Errorf("invalid JSON config: invalid UTF-8")
+	}
+	if err := validateSurrogates(data); err != nil {
+		return err
 	}
 	if c.strict {
 		decoder := json.NewDecoder(bytes.NewReader(data))

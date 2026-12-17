@@ -296,8 +296,9 @@ func main() {
 		config.CloseWait = c.Int("closewait")
 
 		if c.String("c") != "" {
-			err := parseJSONConfig(&config, c.String("c"))
-			checkError(err)
+			if err := parseJSONConfig(&config, c.String("c")); err != nil {
+				return std.LogConfigError(c.String("log"), err)
+			}
 		}
 
 		restoreLog, err := std.RedirectLog(config.Log)

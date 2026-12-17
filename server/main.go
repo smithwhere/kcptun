@@ -278,9 +278,9 @@ func main() {
 		config.CloseWait = c.Int("closewait")
 
 		if c.String("c") != "" {
-			// Currently only JSON configuration files are supported.
-			err := parseJSONConfig(&config, c.String("c"))
-			checkError(err)
+			if err := parseJSONConfig(&config, c.String("c")); err != nil {
+				return std.LogConfigError(c.String("log"), err)
+			}
 		}
 		restoreLog, err := std.RedirectLog(config.Log)
 		if err != nil {
@@ -490,7 +490,9 @@ func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
 	for {
 		stream, err := mux.AcceptStream()
 		if err != nil {
-			log.Println(err)
+			if !errors.Is(err, smux.ErrIdleTimeout) {
+				log.Printf("smux accept from %v: %v", conn.RemoteAddr(), err)
+			}
 			return
 		}
 

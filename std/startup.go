@@ -1,6 +1,7 @@
 package std
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -30,6 +31,22 @@ func RedirectLog(path string) (func(), error) {
 	prev := log.Writer()
 	log.SetOutput(f)
 	return func() { log.SetOutput(prev); f.Close() }, nil
+}
+
+// LogConfigError copies a parse failure to the explicit CLI log only.
+// The partially decoded JSON log path cannot be trusted. Return the error
+// to the caller so the usual stderr diagnostic is still available.
+func LogConfigError(cliLog string, parseErr error) error {
+	if cliLog == "" {
+		return parseErr
+	}
+	restore, err := RedirectLog(cliLog)
+	if err != nil {
+		return errors.Join(parseErr, err)
+	}
+	defer restore()
+	log.Printf("%+v", parseErr)
+	return parseErr
 }
 
 // PrepareTransport validates shared settings before either endpoint listens.

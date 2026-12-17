@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/smithwhere/kcptun/internal/smux"
@@ -252,7 +253,12 @@ func TestPrewarmRecoversWhenServerStartsLate(t *testing.T) {
 }
 
 func TestPrewarmReplacesExpiredSession(t *testing.T) {
+	synctest.Test(t, testPrewarmReplacesExpiredSession)
+}
+
+func testPrewarmReplacesExpiredSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	locks := make([]sync.Mutex, 1)
 	old, replacement := testSession(t), testSession(t)
 	slots := []timedSession{{session: old, expiryDate: time.Now().Add(-time.Second)}}
@@ -270,6 +276,9 @@ func TestPrewarmReplacesExpiredSession(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("expired session not replaced")
 	}
+	// The scavenger is notified before the worker publishes the replacement.
+	// Allow it to finish before cancellation can discard the new session.
+	synctest.Wait()
 	cancel()
 	<-done
 	locks[0].Lock()
