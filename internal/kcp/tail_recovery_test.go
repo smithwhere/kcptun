@@ -192,6 +192,67 @@ func TestManualPacedTailBurstCredit(t *testing.T) {
 	}
 }
 
+func TestManualPacedPairBeforeTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		ackMS       int
+		wantRetries uint64
+	}{
+		{"early", 120, 2},
+		{"fullGrace", 170, 2},
+		{"shortGrace", 171, 0},
+		{"queued", 120, 0},
+		{"refillCredit", 120, 0},
+		{"fec", 120, 0},
+		{"lateDelivery", 120, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k := NewKCP(1, func([]byte, int) {})
+				k.NoDelay(1, 10, 2, 1)
+				s := &UDPSession{kcp: k, chPostProcessing: make(chan sendRequest, 1)}
+				if tc.name == "fec" {
+					s.fecEncoder = newFECEncoder(10, 3, 0)
+				}
+				s.SetRateLimit(16384)
+				for range 36 {
+					k.Send(make([]byte, 1000))
+				}
+				k.flush(IKCP_FLUSH_FULL)
+				time.Sleep(time.Duration(tc.ackMS) * time.Millisecond)
+				if tc.name == "queued" {
+					s.chPostProcessing <- sendRequest{}
+				}
+				limiter := s.rateLimiter.Load()
+				if tc.name == "refillCredit" && !limiter.AllowN(time.Now(), limiter.Burst()-(4095+4*mtuLimit)) {
+					t.Fatal("failed to charge the earlier batch")
+				}
+				before := limiter.Tokens()
+				k.parse_una(30)
+				k.shrink_buf()
+				k.flush(IKCP_FLUSH_FULL)
+				if k.snd_buf.Len() != 6 || limiter.Tokens() != before {
+					t.Fatal("expected a four-packet refill without any ACK-side debit")
+				}
+				time.Sleep(time.Duration(199-tc.ackMS) * time.Millisecond)
+				if tc.name == "lateDelivery" {
+					k.parse_una(32)
+					k.shrink_buf()
+				}
+				k.flush(IKCP_FLUSH_FULL)
+				if k.retransmits != 0 {
+					t.Fatal("retransmission before the base timeout")
+				}
+				time.Sleep(time.Millisecond)
+				k.flush(IKCP_FLUSH_FULL)
+				if k.retransmits != tc.wantRetries {
+					t.Fatalf("at 200 ms retransmissions=%d, want %d", k.retransmits, tc.wantRetries)
+				}
+			})
+		})
+	}
+}
+
 func TestFirstPassiveUpdateInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, tc := range []struct {

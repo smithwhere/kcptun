@@ -796,8 +796,10 @@ and an ACK interval. For the last one or two segments it can instead
 allow for reordering using the greater of two ACK ticks, the minimum
 RTO and the observed RTT variation. This requires an open peer window,
 an empty output queue and enough tokens for the tail, its retry and
-pending refills. The original base RTO and the rate limiter still
-apply. With parity or on a retry it allows the longer of
+pending refills. If an ACK exposes a pair before its first timeout
+and the whole reordering allowance still fits, later writes leave
+that timeout unchanged. The original base RTO and the rate limiter
+still apply. With parity or on a retry it allows the longer of
 a paced round trip and the segment's RTO. When later writes are queued,
 an FEC sender also allows one smoothed RTT for repair. These checks only
 shorten an extended deadline. Duplicate ACKs and later writes cannot

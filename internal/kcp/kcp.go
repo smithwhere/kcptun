@@ -562,8 +562,12 @@ func (kcp *KCP) parse_una(una uint32) int {
 			*b = timeoutBudget{pacing: b.pacing}
 		}
 	}
-	if count > 0 && kcp.manual.remaining > 0 {
-		kcp.trimPacedTail(count)
+	if count > 0 && kcp.manual.rate != 0 {
+		if kcp.manual.remaining > 0 {
+			kcp.trimPacedTail(count)
+		} else if kcp.manual.parity == 0 && kcp.snd_buf.Len() == 2 {
+			kcp.keepPairTimeout()
+		}
 	}
 	return count
 }

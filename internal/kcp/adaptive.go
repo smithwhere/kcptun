@@ -170,13 +170,33 @@ func (k *KCP) burstTailWait(n int, bytes uint64, drain uint32) uint32 {
 	}
 	grace := max(k.rx_minrto, 2*k.interval, uint32(max(0, jitter)))
 	// Credit is only a hint. Allow for both the tail and its retry,
-	// plus any refills a post-processing batch may still be charging.
+	// plus queued refills and any batch still being charged.
 	// Only the sending worker reserves or spends tokens.
-	credit := 2*bytes + uint64(k.snd_buf.Len()-n)*mtuLimit
+	credit := 2*bytes + uint64(k.snd_buf.Len()-n+k.snd_queue.Len())*mtuLimit
 	if grace < drain && p.limiter.Tokens() >= float64(credit) {
 		return grace
 	}
 	return drain
+}
+
+// A cumulative ACK can expose a pair before the base timeout. If
+// both first sends still have the full reordering allowance left,
+// refilling the window must not defer that timeout.
+func (k *KCP) keepPairTimeout() {
+	a, b := k.snd_buf.at(0), k.snd_buf.at(1)
+	if a.xmit != 1 || b.xmit != 1 || a.acked != 0 || b.acked != 0 {
+		return
+	}
+	_, bytes := k.pacedFlightSize(2)
+	delay := k.manual.delay(bytes, k.interval)
+	if delay <= max(a.rto, b.rto) {
+		return
+	}
+	wait := k.burstTailWait(2, bytes, delay)
+	until := currentMs() + wait
+	if wait < delay && _itimediff(a.resendts, until) >= 0 && _itimediff(b.resendts, until) >= 0 {
+		a.trimmed, b.trimmed = true, true
+	}
 }
 
 // A cumulative ACK may leave several tail losses on a much larger
