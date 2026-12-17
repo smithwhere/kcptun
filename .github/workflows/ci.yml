@@ -145,8 +145,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Keep the native architecture check on either hosted image.
-          - runner: ${{ inputs.macos_arm64 == 'macos-15' && 'macos-15' || 'macos-26' }}
+          # Use the alternate Apple Silicon pool for PRs. Keep macOS 26
+          # on master and the same native architecture check on both.
+          - runner: ${{ (github.event_name == 'pull_request' || inputs.macos_arm64 == 'macos-15') && 'macos-15' || 'macos-26' }}
             arch: arm64
           - runner: macos-15-intel
             arch: amd64

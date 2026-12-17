@@ -820,10 +820,11 @@ To build and exercise both endpoints on loopback, run
 `go test -mod=vendor -count=1 -tags=integration ./tests`. The CI jobs run the
 native binaries on Linux, both Intel and Apple Silicon macOS, and an amd64
 FreeBSD VM. The BSD tests also compare the buffer budget against the kernel's
-socket options. If GitHub cannot assign a macOS 26 runner, manually
-dispatch **Source and Runtime Checks** with the `macos-15` Apple Silicon
-image on the same revision. Both images must report `darwin/arm64` and
-pass the same tests. A queued or cancelled job provides no test result.
+socket options. Pull requests use the `macos-15` Apple Silicon pool.
+Pushes to master and manual runs default to `macos-26`. A manual run
+of **Source and Runtime Checks** can select either image on the same
+revision. Both must report `darwin/arm64` and pass the same tests.
+A queued or cancelled job provides no test result.
 
 ### Forward Error Correction
 
