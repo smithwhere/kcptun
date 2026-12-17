@@ -30,6 +30,18 @@ A packet-oriented connection by simulating TCP protocol
 
 For complete documentation, see the associated [Godoc](https://godoc.org/github.com/xtaci/tcpraw).
 
+### Local transport diagnostics
+
+On Linux, `TCPConn.FlowDrops()` counts datagrams that could not be sent
+because their flow lacked a capture handle. This can happen during startup
+or after a flow expires. `WriteTo` returns zero bytes and a pending-flow
+error in this case. KCP leaves the session open for retransmission and
+excludes the discarded packet from `OutPkts` and `OutBytes`.
+
+A listener can continue receiving on its other interfaces if one capture
+socket fails. It logs that failure once. When the last capture socket fails,
+blocked readers and subsequent reads and writes receive the underlying error.
+Closing the connection normally still wakes readers with EOF.
 
 ## Benchmark
 

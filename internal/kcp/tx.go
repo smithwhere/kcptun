@@ -39,6 +39,11 @@ func (s *UDPSession) defaultTx(txqueue []ipv4.Message) {
 		}
 		n, err := s.conn.WriteTo(txqueue[k].Buffers[0], txqueue[k].Addr)
 		if err != nil {
+			// tcpraw reports a missing capture handle as one dropped
+			// datagram. Leave it to ARQ and count only successful writes.
+			if _, pending := err.(interface{ RawTCPFlowPending() }); pending && n == 0 {
+				continue
+			}
 			if !s.stopTx.Load() {
 				s.notifyWriteError(errors.WithStack(err))
 			}

@@ -63,6 +63,13 @@ type message struct {
 	addr net.Addr
 }
 
+// A first write can race the capture of the peer's handshake. KCP can
+// retransmit this datagram without treating the whole socket as broken.
+type flowPendingError struct{}
+
+func (flowPendingError) Error() string      { return "tcpraw: flow has no capture handle" }
+func (flowPendingError) RawTCPFlowPending() {}
+
 // a tcp flow information of a connection pair
 type tcpFlow struct {
 	conn         *net.TCPConn               // the related system TCP connection of this flow
@@ -93,7 +100,11 @@ type tcpConn struct {
 	listener *net.TCPListener // from net.Listen
 
 	// handles
-	handles []*net.IPConn
+	handles       []*net.IPConn
+	captures      atomic.Int32
+	captureFailed chan struct{}
+	captureErr    error // published by closing captureFailed
+	flowDrops     atomic.Uint64
 
 	// packets captured from all related NICs will be delivered to this channel
 	chMessage chan message
@@ -165,13 +176,41 @@ func (conn *tcpConn) cleaner() {
 	}
 }
 
-// captureFlow capture every inbound packets based on rules of BPF
+// Start only once the set of handles and the actual listener port are known.
+func (conn *tcpConn) startCapture(port int) {
+	conn.captureFailed = make(chan struct{})
+	conn.captures.Store(int32(len(conn.handles)))
+	for _, handle := range conn.handles {
+		go conn.captureFlow(handle, port)
+	}
+}
+
+func (conn *tcpConn) captureFailure(local net.Addr, err error) {
+	select {
+	case <-conn.die: // Close interrupts the raw sockets.
+		return
+	default:
+	}
+	cause := fmt.Errorf("tcpraw: capture on %s: %w", local, err)
+	if conn.captures.Add(-1) > 0 {
+		// A wildcard listener can still receive on the other interfaces.
+		log.Print(cause)
+		return
+	}
+	// Only the last capture publishes the error. Wake all current and
+	// future readers, even when no read deadline was set.
+	conn.captureErr = cause
+	close(conn.captureFailed)
+}
+
+// captureFlow delivers inbound packets for a single raw socket.
 func (conn *tcpConn) captureFlow(handle *net.IPConn, port int) {
 	buf := make([]byte, 2048)
 	opt := gopacket.DecodeOptions{NoCopy: true, Lazy: true}
 	for {
 		n, addr, err := handle.ReadFromIP(buf)
 		if err != nil {
+			conn.captureFailure(handle.LocalAddr(), err)
 			return
 		}
 
@@ -262,11 +301,17 @@ func (conn *tcpConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		return 0, nil, errTimeout
 	case <-conn.die:
 		return 0, nil, io.EOF
+	case <-conn.captureFailed:
+		return 0, nil, conn.captureErr
 	case packet := <-conn.chMessage:
 		n = copy(p, packet.bts)
 		return n, packet.addr, nil
 	}
 }
+
+// FlowDrops counts datagrams discarded before their flow had a capture
+// handle. It includes writes during startup and after a flow has expired.
+func (conn *tcpConn) FlowDrops() uint64 { return conn.flowDrops.Load() }
 
 // WriteTo implements the PacketConn WriteTo method.
 func (conn *tcpConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
@@ -282,6 +327,8 @@ func (conn *tcpConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		return 0, errTimeout
 	case <-conn.die:
 		return 0, io.EOF
+	case <-conn.captureFailed:
+		return 0, conn.captureErr
 	default:
 		var raddr *net.TCPAddr
 		raddr, err = net.ResolveTCPAddr("tcp", addr.String())
@@ -297,9 +344,9 @@ func (conn *tcpConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		}
 
 		conn.lockflow(addr, func(e *tcpFlow) {
-			// if the flow doesn't have handle , assume this packet has lost, without notification
 			if e.handle == nil {
-				n = len(p)
+				conn.flowDrops.Add(1)
+				err = flowPendingError{}
 				return
 			}
 
@@ -560,7 +607,7 @@ func DialContext(ctx context.Context, network, address string) (*TCPConn, error)
 	}
 	conn.tcpFingerPrint = fingerPrintLinux.Clone()
 
-	go conn.captureFlow(handle, tcpconn.LocalAddr().(*net.TCPAddr).Port)
+	conn.startCapture(tcpconn.LocalAddr().(*net.TCPAddr).Port)
 	go conn.cleaner()
 
 	// iptables
@@ -633,7 +680,6 @@ func Listen(network, address string) (*TCPConn, error) {
 						}
 						if handle, err := net.ListenIP("ip:tcp", &net.IPAddr{IP: ipaddr.IP, Zone: zone}); err == nil {
 							conn.handles = append(conn.handles, handle)
-							go conn.captureFlow(handle, laddr.Port)
 						} else {
 							lasterr = err
 						}
@@ -642,12 +688,14 @@ func Listen(network, address string) (*TCPConn, error) {
 			}
 		}
 		if len(conn.handles) == 0 {
+			if lasterr == nil {
+				lasterr = errors.New("tcpraw: no local addresses available for capture")
+			}
 			return nil, lasterr
 		}
 	} else {
 		if handle, err := net.ListenIP("ip:tcp", rawListenAddress(laddr)); err == nil {
 			conn.handles = append(conn.handles, handle)
-			go conn.captureFlow(handle, laddr.Port)
 		} else {
 			return nil, err
 		}
@@ -663,6 +711,8 @@ func Listen(network, address string) (*TCPConn, error) {
 	}
 
 	conn.listener = l
+	port := l.Addr().(*net.TCPAddr).Port
+	conn.startCapture(port)
 
 	// start cleaner
 	go conn.cleaner()
@@ -683,7 +733,6 @@ func Listen(network, address string) (*TCPConn, error) {
 			}
 		}
 	}
-	port := l.Addr().(*net.TCPAddr).Port
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, errors.Join(err, conn.Close())
