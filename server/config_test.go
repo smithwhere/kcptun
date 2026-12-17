@@ -27,6 +27,27 @@ func TestParseJSONConfigSuccess(t *testing.T) {
 	}
 }
 
+func TestParseJSONConfigLegacyConn(t *testing.T) {
+	path := writeTempConfig(t, `{"listen":":29900-29902","conn":10}`)
+	var cfg Config
+	if err := parseJSONConfig(&cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Conn != 10 || cfg.Listen != ":29900-29902" {
+		t.Fatalf("got conn=%d listen=%q", cfg.Conn, cfg.Listen)
+	}
+
+	for _, data := range []string{
+		`{"conn":10,"con":1}`,
+		`{"conn":10,"Conn":2}`,
+		`{"conn":"10"}`,
+	} {
+		if err := parseJSONConfig(&Config{}, writeTempConfig(t, data)); err == nil {
+			t.Errorf("accepted invalid server config %s", data)
+		}
+	}
+}
+
 func TestParseJSONConfigMissingFile(t *testing.T) {
 	var cfg Config
 	missing := filepath.Join(t.TempDir(), "missing.json")

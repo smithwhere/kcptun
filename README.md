@@ -127,6 +127,12 @@ When upgrading a pair that relied on the default, configure both peers first.
 **升级提示** 两端都必须显式配置同一私有密钥。空值、旧版内置密钥和示例占位值会导致启动失败。
 JSON 配置优先于命令行和环境变量。未知字段、算法和模式会报错，请检查 `qpp-count` 的拼写。
 
+You can keep `"conn": 10` in an existing server JSON file. Only the client
+uses `conn` to set the number of parallel sessions. The server accepts the
+field for compatibility and does not use it to limit incoming sessions.
+
+旧版服务端 JSON 配置可以保留 `"conn": 10`。并行会话数由客户端的 `conn` 控制，服务端不会用该值限制接入的会话数。
+
 The following commands request 16 MiB buffers. Restrict the listener to the
 intended interfaces. This example accepts local client connections only.
 
