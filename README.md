@@ -111,11 +111,14 @@ attempts fail for lack of space, kcptun keeps the existing buffer and logs a
 warning. Other setup errors close the affected connection or abort listener
 startup.
 
-For [automatic UDP sending](#rate-limit-and-pacing), omit both `sndwnd` and
-`ratelimit` in the JSON file and on the command line. Either option can still
-be set independently. The wire format and the peer's settings are unchanged.
+For [automatic UDP sending](#rate-limit-and-pacing) on the client, omit
+both `sndwnd` and `ratelimit` in JSON and on the command line. The server
+uses a fixed send window of 1024 packets and no rate limit by default.
+Either option can be set independently on either endpoint.
 
-**UDP 自动调节** 省略 `sndwnd` 和 `ratelimit` 时，客户端和服务端根据实际缓冲区、重传和发送队列丢包分别调节每条连接。显式配置其中一项只会固定该项。显式设置 `ratelimit=0` 会关闭自动限速。
+**UDP 发送设置** 客户端省略 `sndwnd` 和 `ratelimit` 时会自动调节发送窗口和速率。
+服务端默认使用固定的 1024 包发送窗口，不限速。两端均可单独指定其中一项。
+显式设置 `ratelimit=0` 会关闭限速。
 
 Set the same private key on both endpoints before using these examples.
 Generate it once (for example with `openssl rand -hex 32`) and transfer it
@@ -152,13 +155,14 @@ which relays the original connection:
 Replace the placeholder key on both sides and review the addresses before starting the services.
 See the [distribution notes](dist/README.md) for service paths and QPP settings.
 
-The templates use automatic UDP sending and disable client session rotation.
+The client template enables automatic UDP sending and leaves session
+rotation off. The server template keeps the fixed server defaults.
 With `autoexpire` enabled, expired sessions stop accepting new local work.
 After another `scavengettl` seconds, the client checks every five seconds and
 closes the session once its last stream closes. A long-lived stream can
 keep a retired session and its buffers alive beyond this grace period.
 
-新版示例省略了固定发送窗口和限速，默认不轮换会话。已有配置不会自动更新。
+客户端示例默认自动调节 UDP 发送，关闭会话轮换。服务端示例沿用固定窗口，默认不限速。已有配置不会自动更新。
 启用轮换后，旧会话在宽限期结束且所有流关闭后才会被回收。
 
 ## Prebuilt binaries / 预编译二进制
@@ -332,8 +336,8 @@ GLOBAL OPTIONS:
    --QPPCount value                 the prime number of pads to use for QPP: The more pads you use, the more secure the encryption. Each pad requires 256 bytes. (default: 61)
    --mode value                     profiles: fast3, fast2, fast, normal, manual (default: "fast")
    --mtu value                      set maximum transmission unit for UDP packets (default: 1350)
-   --ratelimit value                outgoing bytes/s per KCP session (omitted: adaptive UDP pacing, explicit 0: unlimited) (default: 0)
-   --sndwnd value                   send window in packets (omitted: adaptive UDP window) (default: 1024)
+   --ratelimit value                fixed outgoing rate in bytes/s per KCP session (0 disables the limit) (default: 0)
+   --sndwnd value                   fixed send window in packets (0 keeps the KCP default) (default: 1024)
    --rcvwnd value                   set receive window size(num of packets) (default: 1024)
    --datashard value, --ds value    set reed-solomon erasure coding - datashard (default: 10)
    --parityshard value, --ps value  set reed-solomon erasure coding - parityshard (default: 3)
@@ -397,8 +401,9 @@ does not require these commands or capabilities.
 Use `host:port` or `[IPv6]:port` for a TCP target or local listener. Use
 `./name` to disambiguate a Unix socket whose filename looks like an address.
 Startup rejects unknown or duplicate JSON fields, including case variants.
-Omit `sndwnd` and `ratelimit` for automatic control. Neither accepts JSON
-`null`. Explicit zero values retain their documented meaning.
+Omitting `sndwnd` or `ratelimit` enables automatic control of that setting
+on UDP clients and keeps the fixed default on servers. Neither accepts
+JSON `null`. Explicit zero values retain their documented meaning.
 Use `--quiet` or `--quiet=false`. Standalone arguments such as the second
 word of `--quiet false` stop startup so later options cannot be ignored.
 
@@ -413,18 +418,26 @@ Startup returns a configuration error without changing the key derivation.
 
 ### Rate Limit and Pacing
 
-Automatic UDP sending was added after [v20261213](https://github.com/smithwhere/kcptun/releases/tag/v20261213).
-Check the binary's `--help` for “adaptive UDP pacing” before relying on it.
+#### Server settings
 
-UDP sessions automatically adjust their send window and pacing when
+The server uses the same fixed settings for UDP and tcpraw sessions.
+`sndwnd` defaults to 1024 packets. Setting it to zero keeps the KCP
+default. `ratelimit` defaults to zero (unlimited). A positive value sets
+a fixed rate in bytes per second for each session. Setting one option
+leaves the other unchanged. JSON values take precedence over CLI flags.
+`sockbuf` still controls socket buffers and does not change either setting.
+
+#### Automatic UDP sending on the client
+
+The UDP client automatically adjusts its send window and pacing when
 `sndwnd` and `ratelimit` are omitted. Each session starts from the smaller
 of the two local socket buffers. On Linux, macOS, FreeBSD and Windows the
 values are read back from the socket. If readback fails, kcptun uses the
-buffer setup results. A listener supplies its budget to each accepted session.
+buffer setup results.
 
-| Setting | Omitted | Explicit CLI or JSON value |
+| Setting | Omitted on the client | Explicit CLI or JSON value |
 | --- | --- | --- |
-| `sndwnd` | Start with one packet per three MTUs of buffer space, bounded by 4 and the role's default window (128 client, 1024 server) | Keep the configured send window. Zero keeps the KCP default. |
+| `sndwnd` | Start with one packet per three MTUs of buffer space, bounded by 4 and 128 packets | Keep the configured send window. Zero keeps the KCP default. |
 | `ratelimit` | Pace small sockets at 128 times the buffer size per second, with a 1 MiB/s floor. Healthy sockets of at least 1 MiB start unlimited. | Use a fixed rate in bytes/s per session. Zero disables pacing. |
 
 Each explicit option disables only its own adjustment. JSON takes precedence
@@ -535,21 +548,13 @@ Peer credit, half the socket budget including average FEC
 overhead, and 1,024 packets still cap the result.
 The feedback rules below decide when to probe, hold or reduce the limits.
 
-For a 64 KiB to below 1 MiB budget, fully automatic sessions on a listener
-share one peak-rate token bucket. A multi-session client also shares one
-such bucket across its pool. The first eligible session supplies the burst
-and peak rate. Each session retains its own loss feedback and pacing.
+For a 64 KiB to below 1 MiB budget, fully automatic sessions in a
+multi-session client share one peak-rate token bucket across the pool.
+The first eligible session supplies the burst and peak rate. Each session
+retains its own loss feedback and pacing.
 Only one sender at a time reserves future credit from this shared bucket.
 This limits bursts when several timers wake late, at the cost of some
 additional wait under contention. Closing a session cancels its wait.
-On Linux, a busy shared or overflowing listener can read ahead while the
-previous batch is processed in order. This uses the existing receive buffers
-and one additional worker per affected, owned UDP listener. Linux UDP
-batch reads start with 64 descriptors from the existing pool. On owned
-sockets a full 64- or 128-packet read triggers one nonblocking read of
-the same size before decryption. A full read doubles the next batch up
-to 256. A read using at most a quarter of the descriptors halves the
-batch down to 64. This cannot recover packets lost before the first read.
 
 On busy paths with a smoothed RTT above 8 ms and both controls automatic,
 the sender can alternate two adjacent FEC groups while preserving KCP
@@ -773,15 +778,14 @@ After a reduction, a clean interval with a full window of ACKs can double
 the window and rate toward their targets. Lighter traffic recovers in
 smaller steps. Idle sessions wait for ACKs. A healthy large socket returns
 to unlimited pacing. These signals cannot determine exactly where a packet
-was lost. A shared listener's receive drop count cannot identify a single
-sender and is excluded from this calculation.
+was lost. Socket-wide receive drop counts are excluded from this calculation.
 
 Smaller bursts can cost throughput, especially on high-delay links. Pacing
 cannot guarantee lossless UDP delivery. The receive window, KCP wire format,
 peer configuration and tcpraw behavior are unchanged.
 
-Explicit rates charge the actual bytes of each outgoing datagram, including
-FEC parity and duplicate packets. Automatic pacing normally does the same.
+Automatic client pacing normally charges the actual bytes of each outgoing
+datagram, including FEC parity and duplicate packets.
 Below 3,000 bytes of socket budget, a packet reserves a full 1,500-byte
 slot. With FEC and both controls automatic, short packets also consume
 receive queue space. From 64 KiB to below 128 KiB, each datagram costs
@@ -795,6 +799,11 @@ This limits catch-up bursts after a late wakeup without
 discarding other sessions' shared credit. Byte counters still report actual
 traffic. Large groups are sent in order in batches of up to 64 datagrams
 (at most 96,000 bytes). A datagram always stays intact.
+
+#### Fixed rates and shutdown on both endpoints
+
+Explicit rates charge the actual bytes of each outgoing datagram, including
+FEC parity and duplicate packets.
 
 Closing a session cancels a pending rate-limit wait. The sender discards the
 waiting batch and later queued packets without bypassing the limit. Packets
@@ -842,6 +851,17 @@ any extended deadlines.
 Explicit rates range from `0` to `4294967295` bytes/s. For example,
 `--ratelimit 1048576` specifies 1 MiB/s. Out-of-range positive values are
 rejected. With `--pprof`, profiling is available only at `127.0.0.1:6060`.
+
+#### Socket handling and integration tests
+
+On Linux, a busy shared or overflowing listener can read ahead while the
+previous batch is processed in order. This uses the existing receive buffers
+and one additional worker per affected, owned UDP listener. Linux UDP
+batch reads start with 64 descriptors from the existing pool. On owned
+sockets a full 64- or 128-packet read triggers one nonblocking read of
+the same size before decryption. A full read doubles the next batch up
+to 256. A read using at most a quarter of the descriptors halves the
+batch down to 64. This cannot recover packets lost before the first read.
 
 If the first server update runs before the application sets the session
 interval, the scheduler rechecks the default 100 ms delay once at 10 ms.

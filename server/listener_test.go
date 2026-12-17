@@ -15,7 +15,7 @@ func TestServeListenerReturnsErrorAfterClose(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	done := make(chan error, 1)
-	go func() { done <- serveListener(lis, nil, &Config{}, &wg, 0) }()
+	go func() { done <- serveListener(lis, nil, &Config{}, &wg) }()
 	lis.Close()
 	select {
 	case err := <-done:

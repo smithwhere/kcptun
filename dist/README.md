@@ -17,10 +17,12 @@ buffers of 8 MiB on the client and 4 MiB on the server. Each new UDP socket
 adapts to local kernel limits. On Linux, receive and send limits are applied
 independently. No system settings are changed.
 
-The templates omit `sndwnd` and `ratelimit` for automatic UDP sending.
-The client leaves rotation off (`autoexpire=0`). Existing configurations are
-preserved on upgrade. To opt in, remove the corresponding settings in both
-JSON and command-line flags. Explicit `ratelimit=0` disables pacing.
+Both templates omit `sndwnd` and `ratelimit`. The server defaults to a
+fixed window of 1024 packets and no rate limit. The client uses automatic
+UDP sending and leaves rotation off (`autoexpire=0`). Existing configurations
+are preserved on upgrade. To enable automatic control on the client, omit
+the corresponding option in both JSON and command-line flags. Explicit
+`ratelimit=0` disables pacing.
 For deliberate rotation, `scavengettl` sets the grace period before idle
 cleanup. A session with an open stream can outlive that grace period.
 

@@ -65,12 +65,13 @@ func writeTempConfig(t *testing.T, content string) string {
 	return path
 }
 
-func TestExampleAutomaticSending(t *testing.T) {
+func TestServerExamplePreservesSendSettings(t *testing.T) {
 	var cfg Config
+	cfg.SndWnd, cfg.RateLimit = 256, 1<<20
 	if err := parseJSONConfig(&cfg, "../dist/server.json.example"); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ManualRate || cfg.ManualWindow {
-		t.Fatal("example overrides adaptive UDP sending")
+	if cfg.SndWnd != 256 || cfg.RateLimit != 1<<20 {
+		t.Fatal("server example overrides the configured window or rate")
 	}
 }

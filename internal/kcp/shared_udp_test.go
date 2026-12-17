@@ -10,7 +10,7 @@ import (
 )
 
 // Exercise concurrent senders on one real socket, including address
-// demultiplexing, packet order, shared pacing, and shutdown.
+// demultiplexing, packet order, client pool pacing, and shutdown.
 func TestAdaptiveSharedUDP(t *testing.T) {
 	const peers, budget = 8, 128 << 10
 	l, err := ListenWithOptions("127.0.0.1:0", nil, 10, 3)
@@ -31,7 +31,6 @@ func TestAdaptiveSharedUDP(t *testing.T) {
 		s.SetNoDelay(1, 10, 2, 1)
 		s.SetWindowSize(128, 512)
 		s.SetMtu(1350)
-		s.EnableAdaptiveSend(budget, 1350, true, true)
 	}
 	type pair struct{ a, b *UDPSession }
 	var pairs []pair
@@ -43,6 +42,7 @@ func TestAdaptiveSharedUDP(t *testing.T) {
 		}
 		defer a.Close()
 		setup(a)
+		a.EnableAdaptiveSend(budget, 1350, true, true)
 		a.SharePacing(&pool)
 		if _, err := a.Write([]byte{byte(i)}); err != nil {
 			t.Fatal(err)
@@ -53,6 +53,7 @@ func TestAdaptiveSharedUDP(t *testing.T) {
 		}
 		defer b.Close()
 		setup(b)
+		b.SetRateLimit(0)
 		var hello [1]byte
 		if _, err := io.ReadFull(b, hello[:]); err != nil || int(hello[0]) != i {
 			t.Fatalf("hello %d: %v", i, err)

@@ -6,9 +6,8 @@ import (
 	kcp "github.com/smithwhere/kcptun/internal/kcp"
 )
 
-// ConfigureSend applies independently specified options. A zero budget is
-// used for tcpraw, which retains the original fixed settings even on servers
-// that have both UDP and tcpraw listeners enabled.
+// ConfigureSend applies the client's send options. A zero budget keeps
+// tcpraw on fixed settings. The server configures accepted sessions directly.
 func (c *BaseConfig) ConfigureSend(s *kcp.UDPSession, budget int) {
 	s.SetWindowSize(c.SndWnd, c.RcvWnd)
 	if budget == 0 || c.ManualRate {

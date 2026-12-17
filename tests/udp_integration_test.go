@@ -4,6 +4,7 @@ package tests
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -18,7 +19,7 @@ import (
 )
 
 // Build and run both executables with the guest's native Go toolchain.
-// Checking logs also catches flags that accidentally override auto mode.
+// Clients can tune either option. Servers keep fixed values even on small sockets.
 func TestUDPEndpoints(t *testing.T) {
 	dir := t.TempDir()
 	build := exec.CommandContext(t.Context(), "go", "build", "-mod=vendor", "-o", dir+string(os.PathSeparator), "./client", "./server")
@@ -28,16 +29,18 @@ func TestUDPEndpoints(t *testing.T) {
 	}
 	t.Logf("executing on %s/%s", runtime.GOOS, runtime.GOARCH)
 	for _, tc := range []struct {
-		name, config string
-		flags        []string
-		want         string
+		name, config             string
+		flags                    []string
+		clientSend               string
+		serverWindow, serverRate int
 	}{
-		{"adaptive", "{}", nil, "auto_window=true auto_pacing=true"},
-		{"smux-v2-small-window", `{"smuxver":2,"streambuf":8192,"framesize":8192}`, nil, "auto_window=true auto_pacing=true"},
-		{"cli-window", "{}", []string{"--sndwnd", "128"}, "initial_sndwnd=128 initial_bytes_per_sec=16777216 auto_window=false auto_pacing=true"},
-		{"explicit-rate", `{"RateLimit":1048576,"SnDwNd":37}`, []string{"--quiet=false"}, "initial_sndwnd=37 initial_bytes_per_sec=1048576 auto_window=false auto_pacing=false"},
-		{"json-rate", `{"ratelimit":0}`, nil, "initial_bytes_per_sec=0 auto_window=true auto_pacing=false"},
-		{"mixed", `{"sndwnd":37}`, []string{"--sndwnd", "51", "--ratelimit", "0"}, "initial_sndwnd=37 initial_bytes_per_sec=0 auto_window=false auto_pacing=false"},
+		{"defaults", "{}", nil, "auto_window=true auto_pacing=true", 1024, 0},
+		{"smux-v2-small-window", `{"smuxver":2,"streambuf":8192,"framesize":8192}`, nil, "auto_window=true auto_pacing=true", 1024, 0},
+		{"cli-window", "{}", []string{"--sndwnd", "128"}, "initial_sndwnd=128 initial_bytes_per_sec=16777216 auto_window=false auto_pacing=true", 128, 0},
+		{"explicit-rate", `{"RateLimit":1048576,"SnDwNd":37}`, []string{"--quiet=false"}, "initial_sndwnd=37 initial_bytes_per_sec=1048576 auto_window=false auto_pacing=false", 37, 1048576},
+		{"json-rate", `{"ratelimit":0}`, nil, "initial_bytes_per_sec=0 auto_window=true auto_pacing=false", 1024, 0},
+		{"cli-rate", "{}", []string{"--ratelimit", "1048576"}, "initial_bytes_per_sec=1048576 auto_window=true auto_pacing=false", 1024, 1048576},
+		{"mixed", `{"sndwnd":37}`, []string{"--sndwnd", "51", "--ratelimit", "0"}, "initial_sndwnd=37 initial_bytes_per_sec=0 auto_window=false auto_pacing=false", 37, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := filepath.Join(t.TempDir(), "shared.json")
@@ -116,8 +119,20 @@ func TestUDPEndpoints(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !strings.Contains(string(data), tc.want) || !bytes.Contains(data, []byte("effective_rcv=131072 effective_snd=131072")) {
-					t.Fatalf("wrong socket or send settings: %s", data)
+				if !bytes.Contains(data, []byte("effective_rcv=131072 effective_snd=131072")) {
+					t.Fatalf("wrong socket buffers: %s", data)
+				}
+				log := string(data)
+				if path == clientLog {
+					if !strings.Contains(log, tc.clientSend) {
+						t.Fatalf("wrong client send settings: %s", log)
+					}
+					continue
+				}
+				if strings.Contains(log, "UDP send budget=") ||
+					!strings.Contains(log, fmt.Sprintf("configured sndwnd: %d rcvwnd:", tc.serverWindow)) ||
+					!strings.Contains(log, fmt.Sprintf("configured ratelimit: %d\n", tc.serverRate)) {
+					t.Fatalf("expected fixed server send settings: %s", log)
 				}
 			}
 			// Concurrent, incompressible bursts catch datagram truncation and reordering.

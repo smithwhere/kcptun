@@ -56,18 +56,40 @@ func TestAdaptiveLongWindow(t *testing.T) {
 	}
 }
 
-func TestAdaptiveListenerPacing(t *testing.T) {
-	var listener Listener
-	conn := func(l *Listener, auto bool) *UDPSession {
-		s := &UDPSession{kcp: NewKCP(1, nil), l: l}
+func TestAdaptiveSendSkipsAcceptedSessions(t *testing.T) {
+	for _, limit := range []uint32{0, 12345} {
+		s := &UDPSession{kcp: NewKCP(1, nil), l: new(Listener)}
+		s.SetWindowSize(1024, 512)
+		s.SetRateLimit(limit)
+		fixed := s.rateLimiter.Load()
+		for _, opts := range []struct{ window, pacing bool }{
+			{true, true}, {true, false}, {false, true},
+		} {
+			s.EnableAdaptiveSend(64<<10, 1350, opts.window, opts.pacing)
+			s.SharePacing(new(PacingGroup))
+			if s.adaptive != nil || s.kcp.timeouts.pacing != nil || s.kcp.ackBatch != 0 {
+				t.Fatalf("accepted session enabled adaptive controls for %+v", opts)
+			}
+			if s.kcp.snd_wnd != 1024 || s.kcp.rcv_wnd != 512 || s.rateLimiter.Load() != fixed || s.kcp.manual.rate != limit {
+				t.Fatalf("accepted session lost its fixed settings for %+v, rate=%d", opts, limit)
+			}
+		}
+	}
+}
+
+func TestAdaptiveClientPoolPacing(t *testing.T) {
+	var pool PacingGroup
+	conn := func(group *PacingGroup, auto bool) *UDPSession {
+		s := &UDPSession{kcp: NewKCP(1, nil)}
 		s.SetWindowSize(128, 512)
 		s.EnableAdaptiveSend(64<<10, 1350, auto, true)
+		s.SharePacing(group)
 		return s
 	}
-	a, b := conn(&listener, true), conn(&listener, true)
+	a, b := conn(&pool, true), conn(&pool, true)
 	p, q := a.rateLimiter.Load(), b.rateLimiter.Load()
 	if p.shared == nil || p.shared != q.shared || p.Limiter == q.Limiter {
-		t.Fatal("listener budget or private feedback missing")
+		t.Fatal("client pool budget or private feedback missing")
 	}
 	now := time.Now()
 	if !p.shared.AllowN(now, p.Burst()) || q.shared.AllowN(now, 1) {
@@ -76,11 +98,11 @@ func TestAdaptiveListenerPacing(t *testing.T) {
 	if !q.Limiter.AllowN(now, q.Burst()) {
 		t.Fatal("consumed sibling's session credit")
 	}
-	if conn(&listener, false).rateLimiter.Load().shared != nil || conn(nil, true).rateLimiter.Load().shared != nil {
-		t.Fatal("manual or unshared session joined listener budget")
+	if conn(&pool, false).rateLimiter.Load().shared != nil || conn(nil, true).rateLimiter.Load().shared != nil {
+		t.Fatal("manual or unshared session joined client pool")
 	}
-	if conn(new(Listener), true).rateLimiter.Load().shared == p.shared {
-		t.Fatal("two ports share a budget")
+	if conn(new(PacingGroup), true).rateLimiter.Load().shared == p.shared {
+		t.Fatal("two client pools share a budget")
 	}
 	b.SetWindowSize(37, 512)
 	a.SetRateLimit(12345)

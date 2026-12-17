@@ -14,7 +14,7 @@ type sendPacer struct {
 	minCharge     int
 	packetFloor   int          // minimum pacing cost per UDP datagram on small FEC sockets
 	partialCredit bool         // retain unused space in a partial batch at 128–255 KiB
-	shared        *sharedPacer // shared burst cap for a small listener or client pool
+	shared        *sharedPacer // shared burst cap for a client pool
 }
 
 func (p *sendPacer) cost(n int) int { return max(n, p.minCharge) }
@@ -45,8 +45,8 @@ func (p *sendPacer) trimBurst(now time.Time, charge int) {
 	}
 }
 
-// PacingGroup limits simultaneous bursts across automatic sessions on
-// one listener or in one multi-connection client. The first eligible session
+// PacingGroup limits simultaneous bursts across automatic sessions in
+// one multi-connection client. The first eligible session
 // sets the common peak. Each session keeps its own feedback and reservations.
 type PacingGroup struct {
 	once    sync.Once
@@ -480,8 +480,7 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 }
 
 // sendControl belongs to one session and is protected by UDPSession.mu.
-// A listener shares its socket with many peers. Never treat socket-wide
-// overflow counts or process-wide SNMP counters as loss for one peer.
+// Only this session's counters can trigger automatic backoff.
 type sendControl struct {
 	next            time.Time
 	una             uint32
@@ -573,14 +572,14 @@ func (a *sendControl) coalesceClean(k *KCP) bool {
 
 const minAutoRate = 1 << 20
 
-// EnableAdaptiveSend runs after socket and KCP setup. budget is the smaller
-// local socket buffer in bytes. Return the initial window and bytes/second
-// (zero denotes an unlimited healthy rate). No timers or workers are added.
+// EnableAdaptiveSend configures a client from its smaller socket buffer
+// in bytes. Listener sessions always keep their fixed window and rate.
+// Return the initial window and automatic bytes/second (zero if uncapped).
 func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (uint32, uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := s.kcp
-	if budget <= 0 || mtu <= 0 || mtu > mtuLimit || (!window && !pacing) {
+	if s.l != nil || budget <= 0 || mtu <= 0 || mtu > mtuLimit || (!window && !pacing) {
 		return k.snd_wnd, 0
 	}
 	a := &sendControl{
@@ -653,9 +652,6 @@ func (s *UDPSession) EnableAdaptiveSend(budget, mtu int, window, pacing bool) (u
 					p.partialCredit = true
 				}
 			}
-		}
-		if window && a.probeLimit > 0 && s.l != nil {
-			p.shared = s.l.pacing.peak(a.probeLimit, p.Burst())
 		}
 		if budget < 2*mtuLimit {
 			// Two small datagrams can fill a one-packet receive queue even

@@ -1332,7 +1332,6 @@ type (
 		conn         net.PacketConn // the underlying packet connection
 		ownConn      bool           // true if we created conn internally, false if provided by caller
 
-		pacing      PacingGroup
 		sessions    map[string]*UDPSession // pending and accepted sessions
 		sessionLock sync.RWMutex           // also guards publication against Close
 		controlLock sync.Mutex             // never hold sessionLock across caller code

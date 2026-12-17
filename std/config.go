@@ -140,7 +140,7 @@ func startupFields(data []byte) (window, rate bool, err error) {
 			continue
 		}
 		if bytes.Equal(value, []byte("null")) {
-			return false, false, fmt.Errorf("JSON field %q cannot be null, omit it for automatic control", name)
+			return false, false, fmt.Errorf("JSON field %q cannot be null, omit it to keep the existing setting", name)
 		}
 	}
 	return window, rate, nil
