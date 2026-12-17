@@ -77,6 +77,23 @@ class InvalidConfigTests(unittest.TestCase):
                     self.assertNotIn('private-test-value', output)
                     self.assertNotIn('listening on:', output)
 
+    def test_parse_failure_in_cli_log_and_stderr(self):
+        for binary in (args.server, args.client):
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / 'config.json'
+                log = Path(d) / 'service.log'
+                partial = Path(d) / 'partial.log'
+                path.write_text(json.dumps({'log': str(partial), 'key': 'private-value',
+                                            'conn': '10'}), encoding='utf-8')
+                result = subprocess.run([str(binary.resolve()), '--log', str(log), '-c', str(path)],
+                                        capture_output=True, encoding='utf-8', timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(partial.exists())
+                for output in (result.stderr, log.read_text(encoding='utf-8')):
+                    self.assertIn('conn', output)
+                    self.assertNotIn('private-value', output)
+                    self.assertNotIn('listening on:', output)
+
     def test_bind_failure_in_configured_log(self):
         for binary, kind in ((args.server, socket.SOCK_DGRAM), (args.client, socket.SOCK_STREAM)):
             with self.subTest(binary=binary), socket.socket(socket.AF_INET, kind) as bound, \
@@ -166,6 +183,7 @@ class InvalidConfigTests(unittest.TestCase):
                                  (b'{"sndwnd":37,"sndwnd":null}', 'duplicate'),
                                  (b'{"ratelimit":null}', 'ratelimit'),
                                  (b'{"sndwnd":null}', 'sndwnd'),
+                                 (br'{"key":"private\ud83d"}', 'unpaired UTF-16 surrogate'),
                                  (b'{"key":"private\xff"}', 'invalid UTF-8')):
                 with self.subTest(binary=binary, reason=reason), tempfile.TemporaryDirectory() as d:
                     path = Path(d) / 'config.json'

@@ -72,6 +72,7 @@ var (
 	ErrConsumed                  = errors.New("peer consumed more than sent")
 	ErrGoAway                    = errors.New("stream id overflows, should start a new connection")
 	ErrTimeout         net.Error = &timeoutError{}
+	ErrIdleTimeout               = errors.New("idle session expired")
 	ErrWouldBlock                = errors.New("operation would block on IO")
 )
 
@@ -105,9 +106,10 @@ type Session struct {
 	streams    map[uint32]*stream // all streams in this session
 	streamLock sync.Mutex         // locks streams
 
-	die     chan struct{} // flag session has died
-	dieOnce sync.Once
-	closed  int32 // atomic flag for fast IsClosed check
+	die       chan struct{} // flag session has died
+	dieOnce   sync.Once
+	closed    int32 // atomic flag for fast IsClosed check
+	acceptErr error // published by closing die, before the transport is closed
 
 	// socket error handling
 	socketReadError      atomic.Value
@@ -252,12 +254,9 @@ func (s *Session) AcceptStream() (*Stream, error) {
 		return &Stream{handle}, nil
 	case <-deadline:
 		return nil, ErrTimeout
-	case <-s.chSocketReadError:
-		return nil, s.socketReadError.Load().(error)
-	case <-s.chProtoError:
-		return nil, s.protoError.Load().(error)
 	case <-s.die:
-		return nil, io.ErrClosedPipe
+		// A read unblocked by local shutdown must not replace the first cause.
+		return nil, s.acceptErr
 	}
 }
 
@@ -266,9 +265,10 @@ func (s *Session) Accept() (io.ReadWriteCloser, error) {
 	return s.AcceptStream()
 }
 
-func (s *Session) beginClose() bool {
+func (s *Session) beginClose(cause error) bool {
 	var once bool
 	s.dieOnce.Do(func() {
+		s.acceptErr = cause
 		atomic.StoreInt32(&s.closed, 1)
 		close(s.die)
 		once = true
@@ -281,12 +281,16 @@ func (s *Session) beginClose() bool {
 // Serialize the empty check and shutdown with both local and remote SYN.
 // Closing the transport may block, so release streamLock first.
 func (s *Session) CloseIfIdle() bool {
+	return s.closeIfIdle(io.ErrClosedPipe)
+}
+
+func (s *Session) closeIfIdle(cause error) bool {
 	s.streamLock.Lock()
 	if len(s.streams) != 0 {
 		s.streamLock.Unlock()
 		return false
 	}
-	closeConn := s.beginClose()
+	closeConn := s.beginClose(cause)
 	s.streamLock.Unlock()
 	if closeConn {
 		s.conn.Close()
@@ -296,7 +300,11 @@ func (s *Session) CloseIfIdle() bool {
 
 // Close is used to close the session and all streams.
 func (s *Session) Close() error {
-	if !s.beginClose() {
+	return s.closeWithError(io.ErrClosedPipe)
+}
+
+func (s *Session) closeWithError(cause error) error {
+	if !s.beginClose(cause) {
 		return io.ErrClosedPipe
 	}
 
@@ -327,7 +335,7 @@ func (s *Session) notifyReadError(err error) {
 		s.socketReadError.Store(err)
 		close(s.chSocketReadError)
 	})
-	s.Close()
+	s.closeWithError(err)
 }
 
 func (s *Session) notifyWriteError(err error) {
@@ -335,7 +343,7 @@ func (s *Session) notifyWriteError(err error) {
 		s.socketWriteError.Store(err)
 		close(s.chSocketWriteError)
 	})
-	s.Close()
+	s.closeWithError(err)
 }
 
 func (s *Session) notifyProtoError(err error) {
@@ -343,7 +351,7 @@ func (s *Session) notifyProtoError(err error) {
 		s.protoError.Store(err)
 		close(s.chProtoError)
 	})
-	s.Close()
+	s.closeWithError(err)
 }
 
 // IsClosed does a safe check to see if we have shutdown
@@ -425,9 +433,6 @@ func (s *Session) recvLoop() {
 			select {
 			case <-s.bucketNotify:
 			case <-s.die:
-				// If it returns here, Accept() and OpenStream() are unblocked with io.ErrClosedPipe,
-				// causing recvLoop to exit gracefully. If recvLoop is blocked in io.ReadFull, however,
-				// it will be unblocked by a socket read error instead.
 				return
 			}
 		}
@@ -534,6 +539,14 @@ func (s *Session) recvLoop() {
 	}
 }
 
+// Classify expiry while the stream map is locked. Once a session is
+// closed, NumStreams reports zero even if the timeout broke a live stream.
+func (s *Session) expireKeepalive() {
+	if !s.closeIfIdle(ErrIdleTimeout) {
+		s.closeWithError(ErrTimeout)
+	}
+}
+
 // keepalive sends NOP frames periodically to keep the connection alive
 func (s *Session) keepalive() {
 	tickerPing := time.NewTicker(s.config.KeepAliveInterval)
@@ -550,7 +563,7 @@ func (s *Session) keepalive() {
 				// recvLoop may block while bucket is 0, in this case,
 				// session should not be closed.
 				if atomic.LoadInt32(&s.bucket) > 0 {
-					s.Close()
+					s.expireKeepalive()
 					return
 				}
 			}

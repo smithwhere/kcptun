@@ -1,8 +1,8 @@
-<img src="assets/smux.png" alt="smux" height="35px" />
+<img src="https://raw.githubusercontent.com/xtaci/smux/v1.5.55/assets/smux.png" alt="smux" height="35px" />
 
 [![GoDoc][1]][2] [![MIT licensed][3]][4] [![Build Status][5]][6] [![Go Report Card][7]][8] [![Coverage Statusd][9]][10] [![Sourcegraph][11]][12]
 
-<img src="assets/mux.jpg" alt="smux" height="120px" />
+<img src="https://raw.githubusercontent.com/xtaci/smux/v1.5.55/assets/mux.jpg" alt="smux" height="120px" />
 
 [1]: https://godoc.org/github.com/xtaci/smux?status.svg
 [2]: https://godoc.org/github.com/xtaci/smux
@@ -32,7 +32,7 @@ Smux（**S**imple **MU**ltiple**X**ing）是一个用 Golang 实现的多路复�
 5. **公平队列整形**：内建公平调度，避免单个流独占带宽。
 6. **流级滑动窗口**：协议版本 2 起支持 per-stream 拥塞控制，进一步提升吞吐和延迟表现。
 
-![smooth bandwidth curve](assets/curve.jpg)
+![smooth bandwidth curve](https://raw.githubusercontent.com/xtaci/smux/v1.5.55/assets/curve.jpg)
 
 ## 架构
 

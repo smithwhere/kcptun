@@ -175,7 +175,8 @@ type segment struct {
 	xmit     uint32
 	resendts uint32
 	fastack  uint32
-	acked    uint32 // mark if the seg has acked
+	acked    uint8 // mark if the seg has acked
+	trimmed  bool  // a partial ACK shortened this transmission's paced deadline
 	data     []byte
 }
 
@@ -562,7 +563,11 @@ func (kcp *KCP) parse_una(una uint32) int {
 		}
 	}
 	if count > 0 && kcp.manual.rate != 0 {
-		kcp.trimPacedTail()
+		if kcp.manual.remaining > 0 {
+			kcp.trimPacedTail(count)
+		} else if kcp.manual.parity == 0 && kcp.snd_buf.Len() == 2 {
+			kcp.keepPairTimeout()
+		}
 	}
 	return count
 }
@@ -624,7 +629,7 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 	}
 
 	var latest uint32 // the latest ack packet
-	var updateRTT int
+	var updateRTT bool
 	var inSegs uint64
 	var flushSegments int // signal to flush segments
 
@@ -665,6 +670,9 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 		if pktType == IKCP_PACKET_REGULAR {
 			kcp.rmt_wnd = uint32(wnd)
 		}
+		// Check the echoed sequence before UNA discards its slot. Only
+		// the first ACK for a transmitted segment carries a new RTT sample.
+		freshACK := cmd == IKCP_CMD_ACK && kcp.parse_ack(sn)
 		if kcp.parse_una(una) > 0 {
 			flushSegments |= 1
 		}
@@ -672,11 +680,11 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 
 		if cmd == IKCP_CMD_ACK {
 			kcp.debugLog(IKCP_LOG_IN_ACK, "conv", conv, "sn", sn, "una", una, "ts", ts, "rto", kcp.rx_rto)
-			if kcp.parse_ack(sn) {
+			if freshACK {
 				flushSegments |= kcp.parse_fastack(sn, ts)
+				updateRTT = true
+				latest = ts
 			}
-			updateRTT |= 1
-			latest = ts
 		} else if cmd == IKCP_CMD_PUSH {
 			repeat := true
 			if _itimediff(sn, kcp.rcv_nxt+kcp.rcv_wnd) < 0 {
@@ -716,7 +724,7 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 
 	// update rtt with the latest ts
 	// ignore the FEC packet
-	if updateRTT != 0 && pktType == IKCP_PACKET_REGULAR {
+	if updateRTT && pktType == IKCP_PACKET_REGULAR {
 		current := currentMs()
 		if _itimediff(current, latest) >= 0 {
 			kcp.update_ack(_itimediff(current, latest))
@@ -803,7 +811,12 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 			a.promptACKs--
 			prompt = true
 		}
-		if ackNoDelay || repaired || longPath || prompt || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
+		// Without parity, losing a full MTU of selective ACKs can cause
+		// a later batch to trigger a false fast retry of the entire prefix.
+		// Bound that batch and report the first gap promptly.
+		plain := a != nil && a.uncappedPlain(kcp) && kcp.rx_srtt > 8 &&
+			(n >= 8 || kcp.rcv_buf.Len() > 0 && (!hadGap || n >= 4))
+		if ackNoDelay || repaired || longPath || prompt || plain || n >= int(kcp.mtu/IKCP_OVERHEAD) ||
 			(kcp.ackBatch > 0 && n >= kcp.ackBatch) {
 			kcp.flush(IKCP_FLUSH_ACKONLY)
 		}
@@ -1024,8 +1037,8 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		}
 		since := current
 		kcp.scanValid = true
-		var paced uint32
-		checkPacing := kcp.manual.rate != 0
+		var paced, repairWait uint32
+		checkPacing := true
 		var initialRTO uint32
 		for i, n := start, kcp.snd_buf.Len(); i < n; i++ {
 			segment := kcp.snd_buf.at(i)
@@ -1055,14 +1068,33 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				change++
 				earlyRetransSegs++
 			} else if _itimediff(current, segment.resendts) >= 0 { // RTO
-				// Count the manually paced flight once per scan.
-				// ACK-driven recovery and RTO backoff stay independent.
-				if checkPacing {
-					paced = kcp.pacedRTO()
-					checkPacing = false
+				delay := kcp.flightRTO(segment, n)
+				// A refill must not postpone a trimmed tail again. Otherwise
+				// keep accounting for queued bytes as the flight grows.
+				if kcp.manual.rate != 0 && !segment.trimmed {
+					if checkPacing {
+						paced = kcp.pacedRTO()
+						if paced != 0 {
+							repairWait = kcp.pacedRepairWait(n)
+							if i == 0 && paced > segment.rto {
+								kcp.probeInitialTail(n)
+							}
+						}
+						checkPacing = false
+					}
+					delay = paced
+					if repairWait != 0 && segment.xmit == 1 {
+						limit := min(IKCP_RTO_MAX, segment.rto+100)
+						delay = max(delay, min(limit, max(kcp.rx_rto, segment.rto)+repairWait))
+					}
 				}
-				delay := max(paced, kcp.flightRTO(segment, n))
 				if delay > 0 && _itimediff(segment.ts+delay, current) > 0 {
+					if p := &kcp.manual; p.rate != 0 {
+						p.pending = n
+						if p.remaining == 0 {
+							p.remaining, p.recheck = n, n/2
+						}
+					}
 					segment.resendts = segment.ts + delay
 					nextUpdate = min(nextUpdate, segment.resendts-current)
 					if segment.fastack != 0 && segment.fastack != 0xffffffff {
@@ -1094,6 +1126,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 				}
 				current = currentMs()
 				segment.xmit++
+				segment.trimmed = false
 				segment.ts = current
 				segment.wnd = seg.wnd
 				segment.una = seg.una

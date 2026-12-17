@@ -1,4 +1,4 @@
-<img src="assets/kcp-go.png" alt="kcp-go" height="100px" />
+<img src="https://raw.githubusercontent.com/xtaci/kcp-go/v5.6.66/assets/kcp-go.png" alt="kcp-go" height="100px" />
 
 
 [![GoDoc][1]][2] [![Powered][9]][10] [![MIT licensed][11]][12] [![Build Status][3]][4] [![Go Report Card][5]][6] [![Coverage Status][7]][8] [![Sourcegraph][13]][14]
@@ -71,7 +71,7 @@
 
 ### KCP-GO 分层模型
 
-<img src="assets/layermodel.jpg" alt="layer-model" />
+<img src="https://raw.githubusercontent.com/xtaci/kcp-go/v5.6.66/assets/layermodel.jpg" alt="layer-model" />
 
 ## 关键设计考量
 
@@ -145,7 +145,7 @@ kcp-go 仍需警惕的攻击面包括：
 
 下图展示了完整帧格式，便于与 Wireshark 等工具对照：
 
-<img src="assets/frame.png" alt="Frame Format" height="109px" />
+<img src="https://raw.githubusercontent.com/xtaci/kcp-go/v5.6.66/assets/frame.png" alt="Frame Format" height="109px" />
 
 ```
 NONCE:
@@ -365,7 +365,7 @@ ok      github.com/xtaci/kcp-go/v5      64.151s
 ## 典型火焰图
 
 下图为 kcptun 运行时采集的典型 CPU 火焰图，可用来定位热点函数和锁竞争：
-![Flame Graph in kcptun](assets/flame.png)
+![Flame Graph in kcptun](https://raw.githubusercontent.com/xtaci/kcp-go/v5.6.66/assets/flame.png)
 
 
 

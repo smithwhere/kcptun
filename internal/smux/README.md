@@ -1,8 +1,8 @@
-<img src="assets/smux.png" alt="smux" height="35px" />
+<img src="https://raw.githubusercontent.com/xtaci/smux/v1.5.55/assets/smux.png" alt="smux" height="35px" />
 
 [![GoDoc][1]][2] [![MIT licensed][3]][4] [![Build Status][5]][6] [![Go Report Card][7]][8] [![Coverage Statusd][9]][10] [![Sourcegraph][11]][12]
 
-<img src="assets/mux.jpg" alt="smux" height="120px" /> 
+<img src="https://raw.githubusercontent.com/xtaci/smux/v1.5.55/assets/mux.jpg" alt="smux" height="120px" />
 
 [1]: https://godoc.org/github.com/xtaci/smux?status.svg
 [2]: https://godoc.org/github.com/xtaci/smux
@@ -32,7 +32,7 @@ Smux (**S**imple **MU**ltiple**X**ing) is a multiplexing library for Golang. It 
 5. Built-in fair queue traffic shaping.
 6. Per-stream sliding window for congestion control (protocol version 2+).
 
-![smooth bandwidth curve](assets/curve.jpg)
+![smooth bandwidth curve](https://raw.githubusercontent.com/xtaci/smux/v1.5.55/assets/curve.jpg)
 
 ## Architecture
 

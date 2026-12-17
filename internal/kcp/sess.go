@@ -258,7 +258,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 	}
 
 	// start per-session updater
-	SystemTimedSched.Put(sess.update, time.Now())
+	SystemTimedSched.Put(func() { sess.updateOnce(SystemTimedSched, true) }, time.Now())
 
 	currestab := atomic.AddUint64(&DefaultSnmp.CurrEstab, 1)
 	maxconn := atomic.LoadUint64(&DefaultSnmp.MaxConn)
@@ -369,6 +369,9 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 
 			waitsnd = s.kcp.WaitSnd()
 			if waitsnd >= int(s.kcp.snd_wnd) || !s.writeDelay {
+				if a := s.kcp.timeouts.pacing; a != nil && a.smallFEC {
+					a.probeBulkWrite(s.kcp)
+				}
 				// put the packets on wire immediately if the inflight window is full
 				// or if we've specified write no delay(NO merging of outgoing bytes)
 				// we don't have to wait until the periodical update() procedure uncorks.
@@ -535,6 +538,7 @@ func (s *UDPSession) SetWriteDelay(delay bool) {
 func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
 	if s.adaptive != nil && sndwnd > 0 {
+		s.adaptive.endBulkProbe(time.Now())
 		s.adaptive.maxWindow = 0
 		if p := s.rateLimiter.Load(); p != nil && (p.shared != nil || p.packetFloor != 0) {
 			s.rateLimiter.Store(&sendPacer{Limiter: p.Limiter, minCharge: p.minCharge})
@@ -670,12 +674,13 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 
 	s.mu.Lock()
 	if s.adaptive != nil {
+		s.adaptive.endBulkProbe(time.Now())
 		s.adaptive.pacer = nil
 		s.kcp.ackBatch = 0
 		s.kcp.resetTimeoutBudget()
 		s.kcp.fecAckLimit = 0
 	}
-	p := manualPacing{rate: bytesPerSecond, overhead: s.headerSize}
+	p := manualPacing{rate: bytesPerSecond, overhead: s.headerSize, limiter: limiter, queue: s.chPostProcessing}
 	if aead, ok := s.block.(*aeadCrypt); ok {
 		p.overhead += aead.Overhead()
 	}
@@ -917,6 +922,10 @@ func (s *UDPSession) waitForPacing(limiter *rate.Limiter, n int) bool {
 
 // sess update to trigger protocol
 func (s *UDPSession) update() {
+	s.updateOnce(SystemTimedSched, false)
+}
+
+func (s *UDPSession) updateOnce(sched *TimedSched, first bool) {
 	select {
 	case <-s.die:
 	default:
@@ -930,8 +939,23 @@ func (s *UDPSession) update() {
 			s.notifyWriteEvent()
 		}
 		s.mu.Unlock()
-		// self-synchronized timed scheduling
-		SystemTimedSched.Put(s.update, time.Now().Add(time.Duration(interval)*time.Millisecond))
+		now := time.Now()
+		// The first flush can precede AcceptKCP and SetNoDelay. Recheck
+		// the default interval once at the earliest possible ACK tick.
+		// Keep a single timer chain and preserve the original time base.
+		if first && s.l != nil && interval == IKCP_INTERVAL {
+			sched.Put(func() {
+				if s.isClosed() {
+					return
+				}
+				s.mu.Lock()
+				tick := min(s.kcp.interval, uint32(IKCP_INTERVAL))
+				s.mu.Unlock()
+				sched.Put(s.update, now.Add(time.Duration(tick)*time.Millisecond))
+			}, now.Add(time.Duration(ClampInterval(0))*time.Millisecond))
+			return
+		}
+		sched.Put(s.update, now.Add(time.Duration(interval)*time.Millisecond))
 	}
 }
 
@@ -1106,6 +1130,7 @@ func (s *UDPSession) notifyWriteError(err error) {
 // packet input pipeline:
 // network -> [decryption ->] [crc32 ->] [FEC ->] [KCP input ->] stream -> application
 func (s *UDPSession) packetInput(data []byte) {
+	wireSize := len(data)
 	switch block := s.block.(type) {
 	case nil:
 	case *aeadCrypt:
@@ -1149,14 +1174,19 @@ func (s *UDPSession) packetInput(data []byte) {
 		return
 	}
 
+	s.inputDatagram(data, wireSize)
+}
+
+// Count accepted datagrams at the same boundary as tx, including the
+// nonce, checksum or AEAD tag stripped by the session or listener.
+func (s *UDPSession) inputDatagram(data []byte, wireSize int) {
+	atomic.AddUint64(&DefaultSnmp.InPkts, 1)
+	atomic.AddUint64(&DefaultSnmp.InBytes, uint64(wireSize))
 	s.kcpInput(data)
 }
 
 // kcpInput inputs a decrypted and crc32-checked packet into kcp with FEC handling
 func (s *UDPSession) kcpInput(data []byte) {
-	atomic.AddUint64(&DefaultSnmp.InPkts, 1)
-	atomic.AddUint64(&DefaultSnmp.InBytes, uint64(len(data)))
-
 	// 16bit kcp cmd [81-84] and frg [0-255] will not overlap with FEC type 0x00f1 0x00f2
 	fecFlag := binary.LittleEndian.Uint16(data[4:])
 
@@ -1230,15 +1260,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 			k.flush(IKCP_FLUSH_FULL)
 		}
 
-		// On a paced socket or a busy FEC path a full window can arrive just
-		// after a timer tick. Probe before waking the writer, under the
-		// same lock and with the same loss and credit checks as update.
-		if a := k.timeouts.pacing; a != nil && k.snd_una != previousUNA &&
-			(a.probeLimit > 0 || a.uncappedFEC(k)) &&
-			!a.hadLoss && a.speed == a.baseRate && k.minRTT > 8 && k.snd_una-a.una >= k.snd_wnd &&
-			(k.snd_wnd < a.maxWindow || k.snd_wnd < a.longLimit(k)) {
-			s.adjustSend(time.Now())
-		}
+		s.probeAfterACK(previousUNA)
 
 		// to notify the readers to receive the data if there's any
 		if n := s.kcp.PeekSize(); n > 0 {
@@ -1269,9 +1291,11 @@ func (s *UDPSession) kcpInput(data []byte) {
 		defer s.mu.Unlock()
 
 		s.kcp.fecAckLimit = 0
+		previousUNA := s.kcp.snd_una
 		if ret := s.kcp.Input(data, IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
 			atomic.AddUint64(&DefaultSnmp.KCPInErrors, 1)
 		}
+		s.probeAfterACK(previousUNA)
 
 		if n := s.kcp.PeekSize(); n > 0 {
 			s.notifyReadEvent()
@@ -1282,6 +1306,20 @@ func (s *UDPSession) kcpInput(data []byte) {
 			s.notifyWriteEvent()
 		}
 		return
+	}
+}
+
+// A whole window can arrive between ticks, even on a path without FEC.
+// Probe before waking the writer, with the same loss and credit checks
+// as update. Manual windows and manual rates never enter this path.
+func (s *UDPSession) probeAfterACK(previousUNA uint32) {
+	k := s.kcp
+	if a := k.timeouts.pacing; a != nil && k.snd_una != previousUNA &&
+		(a.probeLimit > 0 || a.uncappedFEC(k) || a.uncappedPlain(k)) &&
+		!a.hadLoss && a.speed == a.baseRate && k.minRTT > 8 &&
+		(k.snd_una-a.una >= k.snd_wnd || a.startupProbe(k, k.snd_una-a.una)) &&
+		(k.snd_wnd < a.maxWindow || k.snd_wnd < a.longLimit(k)) {
+		s.adjustSend(time.Now())
 	}
 }
 
@@ -1312,6 +1350,7 @@ type (
 
 // packet input stage
 func (l *Listener) packetInput(data []byte, addr net.Addr) {
+	wireSize := len(data)
 	switch block := l.block.(type) {
 	case nil:
 	case *aeadCrypt:
@@ -1400,7 +1439,7 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 		// If we have a valid conversation id or we cannot get conversation id from the packet,
 		// just feed the data into the existing session.
 		if !hasConv || conv == s.kcp.conv {
-			s.kcpInput(data)
+			s.inputDatagram(data, wireSize)
 			return
 		}
 		// conversation id mismatched, only accept reset packet with sn == 0
@@ -1427,7 +1466,7 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 
 	// new session
 	s = newUDPSession(conv, l.dataShards, l.parityShards, l, l.conn, false, addr, l.block)
-	s.kcpInput(data)
+	s.inputDatagram(data, wireSize)
 	l.sessionLock.Lock()
 	if l.isClosed() {
 		l.sessionLock.Unlock()

@@ -457,6 +457,23 @@ peer credit and one paced RTT. At a 1350-byte MTU, 10+3 FEC and 40 ms
 minimum RTT, the paced limits are 191 packets at 64 KiB and 382 at
 128 KiB. The pacing rate and burst stay unchanged.
 
+At the initial paced window, a busy FEC sender can take that startup
+step after a clean half-window of ACKs (at least 16 segments) if three
+quarters of the window are still outstanding. One retry is also allowed
+if the ACKs cover at least one group of data shards. This keeps a late
+ACK for the last small write from stalling a new transfer. Peer credit,
+a minimum RTT above 8 ms and the same stable RTT and pacing limits apply.
+Local queue drops and recent backoff still prevent the early probe.
+
+With 64 KiB to below 128 KiB and both controls automatic, an FEC session
+can also use recent ACKs from short writes. Once the peer has acknowledged
+at least 16 segments and one initial window, a write filling that window
+can admit up to eight initial windows. One paced RTT at the original rate,
+peer credit and the role limit bound the result. This requires delayed
+FEC ACKs, a minimum RTT above 8 ms, a smoothed RTT within 25% of that
+minimum, and no new retries, local queue drops or recent backoff.
+The write itself changes neither the pacing rate nor burst size.
+
 At 128 KiB to below 1 MiB, a busy client can skip the intermediate
 256-packet step and grow up to threefold. This requires the same clean
 interleaved traffic, at least three quarters of the window still in
@@ -490,9 +507,22 @@ the flight window. With the same ACK and RTT evidence, an uncapped socket
 using both automatic controls can try up to twice its initial window,
 within the role's default window. Manual rates remain fixed.
 
+On the 64 to below 128 KiB FEC tier, a full clean window of ACKs with
+at least three quarters of the window still outstanding can also try
+twice the starting rate for one feedback interval, capped at 16 MiB/s.
+The same stable RTT and peer credit checks apply. The packet charges,
+shared peak and burst size stay unchanged. An idle or held sample ends
+the probe, as does an explicit rate or send window.
+
 With both controls automatic and at least 1 MiB of socket budget, a busy
 path with a minimum RTT above 8 ms can grow past the initial client limit.
-Each probe needs a full window of ACKs and normally doubles the window.
+Probes normally require a full window of ACKs and double the window.
+Without FEC the first probe can run after one eighth of the window
+(at least 16 ACKs) with half the window still outstanding, a clean
+sample and a smoothed RTT within 25% of its minimum. Above 8 ms of
+smoothed RTT the receiver flushes at eight ACKs, on the first gap and
+every four ACKs while a gap remains. This costs extra ACK datagrams
+but bounds how many selective ACKs one dropped datagram can erase.
 With FEC and delayed ACKs, the sender can probe on ACK arrival. It can
 triple the window when the minimum RTT exceeds eight update intervals and
 at least half the window is still in flight, or exceeds two intervals
@@ -660,6 +690,31 @@ retires its budget even when new data has filled the window. These limits
 can delay recovery of additional genuine losses. ACK-driven retries and
 new data bypass this wait.
 
+Without FEC, a fully automatic sender with at least 1 MiB of socket
+budget and a smoothed RTT above 8 ms gives two probes half a smoothed
+RTT (up to 24 ms) for 32 or more segments in flight. At 64 or more
+segments, at the original rate and without recent backoff, it sends
+one probe immediately and a second after one smoothed
+RTT (up to 32 ms). One isolated timeout with 1 to 15 ACKs that held
+both limits can keep this schedule for the next transfer. A local queue
+drop, repeated loss or rate recovery keeps the shorter schedule.
+
+After the two probes (up to 64 ms), the first retry batches are spaced
+16 ms apart. New cumulative ACK progress can defer the next batch by
+one slot. Duplicate or selective ACKs cannot extend the wait. This
+slower phase lasts at most eight smoothed RTTs, capped at 192 ms from
+the end of the probe period. Then the usual drain resumes, even if ACKs
+keep trickling in. Fewer than four remaining segments shorten the wait.
+This limits duplicate traffic when the return path stalls. Additional
+real losses without feedback can take longer to recover. ACK-driven
+retries bypass the timer budget.
+On these sockets or on
+paced FEC sockets with 64 KiB to below 1 MiB, a busy first transmission
+with at least 16 segments in flight can get up to 16 ms more than its
+base RTO for a delayed ACK batch. Fast retries and repeated timeouts
+bypass that allowance. Only the first ACK of an outstanding transmission
+can supply a new RTT sample.
+
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
 retries are fast or early retransmissions, at most one per 32 newly
@@ -685,8 +740,22 @@ session at its initial pacing rate can hold both limits on a single
 ACK-driven retry after at least 16 ACKs and one group of data shards.
 A full window at the usual sparse ratio can still probe. This requires
 peer credit, a minimum RTT above 8 ms and a smoothed RTT no more than
-25% above that minimum. A timeout or local queue drop still cuts both
-limits.
+25% above that minimum. With the same RTT and credit conditions, at
+least half the window still outstanding and ACKs covering at least
+16 segments and one data group, a window at or below its starting size
+can also tolerate occasional timeouts. One retry after half a window
+can permit growth at the starting rate. Above the starting window and
+within the normal role limit, a busy sender can hold on a single timeout
+after a full window of ACKs covering at least 64 segments. Repeated
+losses still reduce the limits.
+
+Without FEC, a fully automatic sender with at least 1 MiB of budget
+and the same stable RTT and credit can hold a busy window with at most
+one retry per eight ACKs and one timeout per 16 ACKs. Growth still
+requires a full window with no timeout and at most one retry per 32 ACKs.
+Both this sender and the smaller paced sockets can hold after one
+isolated timeout with 1–15 ACKs and a clean preceding interval.
+Local queue drops always take precedence.
 
 With FEC, both controls automatic and a buffer budget of at least 1 MiB,
 the sender can allow for a repair that races a retransmission timer.
@@ -738,9 +807,35 @@ the estimated time to send outstanding data and receive acknowledgments
 from a similarly paced peer. This estimate includes framing and average
 parity overhead. It is capped at 60 seconds from the last transmission.
 It can delay timeout recovery for a real loss under a low rate cap.
-If a cumulative ACK leaves just the tail, the sender can shorten an
-extended deadline to one more paced round trip or the segment's current
-RTO, whichever is longer. Duplicate ACKs cannot extend that deadline.
+With FEC, at least one group in flight and a smoothed RTT above 8 ms,
+the first expiry can also use the current RTO and one group's estimated
+send time. The allowance is limited to a quarter of the smoothed RTT
+and 50 ms. This recheck adds at most 100 ms to the original base RTO.
+The larger serialization estimate above still applies.
+
+Before the first ACK, a compact manually paced burst of at least 16
+segments can probe its final two segments at their original timeouts.
+This requires no FEC or KCP congestion control, a peer window covering
+the flight, an empty output queue and enough burst credit. Both tail
+segments must carry at least half an MSS and their paced round trip
+must exceed the base RTO. When only the ACKs are late, this can send
+two extra datagrams. Both still pass through the normal rate limiter.
+
+When cumulative ACKs retire half of a previously extended flight, the
+sender rechecks the remaining bytes separately from later writes. On
+the first transmission without FEC it allows one more outbound drain
+and an ACK interval. For the last one or two segments it can instead
+allow for reordering using the greater of two ACK ticks, the minimum
+RTO and the observed RTT variation. This requires an open peer window,
+an empty output queue and enough tokens for the tail, its retry and
+pending refills. If an ACK exposes a pair before its first timeout
+and the whole reordering allowance still fits, later writes leave
+that timeout unchanged. The original base RTO and the rate limiter
+still apply. With parity or on a retry it allows the longer of
+a paced round trip and the segment's RTO. When later writes are queued,
+an FEC sender also allows one smoothed RTT for repair. These checks only
+shorten an extended deadline. Duplicate ACKs and later writes cannot
+postpone a shortened deadline.
 ACK-driven retries remain available. Setting the rate to zero clears
 any extended deadlines.
 
@@ -748,14 +843,20 @@ Explicit rates range from `0` to `4294967295` bytes/s. For example,
 `--ratelimit 1048576` specifies 1 MiB/s. Out-of-range positive values are
 rejected. With `--pprof`, profiling is available only at `127.0.0.1:6060`.
 
+If the first server update runs before the application sets the session
+interval, the scheduler rechecks the default 100 ms delay once at 10 ms.
+This lets a shorter interval take effect for the first ACK cycle.
+Subsequent updates use the configured interval as usual.
+
 To build and exercise both endpoints on loopback, run
 `go test -mod=vendor -count=1 -tags=integration ./tests`. The CI jobs run the
 native binaries on Linux, both Intel and Apple Silicon macOS, and an amd64
 FreeBSD VM. The BSD tests also compare the buffer budget against the kernel's
-socket options. If GitHub cannot assign a macOS 26 runner, manually
-dispatch **Source and Runtime Checks** with the `macos-15` Apple Silicon
-image on the same revision. Both images must report `darwin/arm64` and
-pass the same tests. A queued or cancelled job provides no test result.
+socket options. Pull requests use the `macos-15` Apple Silicon pool.
+Pushes to master and manual runs default to `macos-26`. A manual run
+of **Source and Runtime Checks** can select either image on the same
+revision. Both must report `darwin/arm64` and pass the same tests.
+A queued or cancelled job provides no test result.
 
 ### Forward Error Correction
 
@@ -775,6 +876,11 @@ The bandwidth overhead can be calculated as: `parityshard / datashard`.
 For the default setting (10 data, 3 parity), the overhead is 30%.
 
 Shard counts must be nonnegative. When FEC is enabled, data and parity shard counts must total at most 256. Invalid settings are rejected at startup.
+
+JSON configuration must be valid UTF-8. A UTF-16 surrogate escape needs
+its matching partner. A parse failure reports the byte offset for an
+unpaired surrogate without disclosing the value. Startup reports parse
+errors on stderr and copies them to an explicit CLI `--log` file.
 
 `--mtu` is limited to 1500 bytes and must leave at least 50 bytes after encryption and FEC overhead. With the default AES encryption and FEC, the minimum is 78 bytes. Invalid MTU settings are rejected instead of silently using the default.
 
@@ -923,7 +1029,7 @@ type Snmp struct {
     OutPkts          uint64 // outgoing packets count
     InSegs           uint64 // incoming KCP segments
     OutSegs          uint64 // outgoing KCP segments
-    InBytes          uint64 // UDP bytes received
+    InBytes          uint64 // Accepted datagram bytes, including encryption overhead
     OutBytes         uint64 // UDP bytes sent
     RetransSegs      uint64 // accumulated retransmitted segments
     FastRetransSegs  uint64 // accumulated fast retransmitted segments
