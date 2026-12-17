@@ -100,6 +100,152 @@ func TestManualPacedTailAcrossTimeouts(t *testing.T) {
 	})
 }
 
+func TestManualPacedTailBurstCredit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail int
+		wait uint32
+	}{
+		{"single", 1, 30},
+		{"pair", 2, 30},
+		{"splitACK", 2, 30},
+		{"largeTail", 3, 198},
+		{"queued", 2, 135},
+		{"insufficientCredit", 2, 135},
+		{"refill", 2, 135},
+		{"closedWindow", 2, 135},
+		{"jitter", 2, 80},
+		{"slowTick", 2, 60},
+		{"retry", 2, 260},
+		{"fec", 2, 344},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k := NewKCP(1, func([]byte, int) {})
+				k.NoDelay(1, 10, 2, 1)
+				s := &UDPSession{kcp: k, chPostProcessing: make(chan sendRequest, 1)}
+				if tc.name == "fec" {
+					s.headerSize, s.fecEncoder = 28, newFECEncoder(10, 3, 0)
+				}
+				s.SetRateLimit(16384)
+				for range 32 {
+					k.Send(make([]byte, 1000))
+				}
+				k.flush(IKCP_FLUSH_FULL)
+				time.Sleep(200 * time.Millisecond)
+				k.flush(IKCP_FLUSH_FULL)
+				time.Sleep(50 * time.Millisecond)
+				limiter := s.rateLimiter.Load()
+				switch tc.name {
+				case "splitACK":
+					k.parse_una(29)
+					k.shrink_buf()
+					k.update_ack(250)
+				case "queued":
+					s.chPostProcessing <- sendRequest{}
+				case "insufficientCredit", "refill":
+					credit := 4095
+					if tc.name == "refill" {
+						k.parse_una(16)
+						k.shrink_buf()
+						k.Send(make([]byte, 1000))
+						k.flush(IKCP_FLUSH_FULL)
+						credit += mtuLimit
+					}
+					if !limiter.AllowN(time.Now(), limiter.Burst()-credit) {
+						t.Fatal("could not charge the previous burst")
+					}
+				case "closedWindow":
+					k.rmt_wnd = 0
+				case "jitter":
+					k.rx_srtt, k.rx_rttvar, k.minRTT = 250, 80, 150
+				case "slowTick":
+					k.NoDelay(1, 30, 2, 1)
+				case "retry":
+					k.snd_buf.at(30).xmit, k.snd_buf.at(31).xmit = 2, 2
+				}
+				before := limiter.Tokens()
+				una := uint32(32 - tc.tail)
+				k.parse_una(una)
+				k.shrink_buf()
+				if limiter.Tokens() != before {
+					t.Fatal("ACK handling changed rate credit")
+				}
+				for i := range tc.tail {
+					if got := k.snd_buf.at(i).resendts - currentMs(); got != tc.wait {
+						t.Fatalf("tail %d waits %d ms, want %d", i, got, tc.wait)
+					}
+				}
+				time.Sleep(time.Duration(tc.wait-1) * time.Millisecond)
+				k.parse_una(una)
+				k.flush(IKCP_FLUSH_FULL)
+				if k.retransmits != 0 {
+					t.Fatal("premature retransmission")
+				}
+				time.Sleep(time.Millisecond)
+				k.flush(IKCP_FLUSH_FULL)
+				if k.retransmits != uint64(tc.tail) {
+					t.Fatalf("retransmissions=%d, want %d", k.retransmits, tc.tail)
+				}
+			})
+		})
+	}
+}
+
+func TestFirstPassiveUpdateInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			first, passive bool
+			tick, want     int
+		}{
+			{"fast", true, true, 10, 10},
+			{"medium", true, true, 40, 40},
+			{"default", true, true, 100, 100},
+			{"slower", true, true, 200, 100},
+			{"closed", true, true, 0, 0},
+			{"client", true, false, 10, 100},
+			{"steady", false, true, 10, 100},
+		} {
+			s := &UDPSession{kcp: NewKCP(1, func([]byte, int) {}), die: make(chan struct{})}
+			if tc.passive {
+				s.l = &Listener{}
+			}
+			// Drive the scheduler's pending tasks without a background
+			// worker so SetNoDelay always races just after the first flush.
+			sched := new(TimedSched)
+			start := time.Now()
+			s.updateOnce(sched, tc.first)
+			if len(sched.prependTasks) != 1 {
+				t.Fatalf("%s: expected one pending update", tc.name)
+			}
+			if tc.tick == 0 {
+				close(s.die)
+			} else {
+				s.SetNoDelay(1, tc.tick, 2, 1)
+			}
+			if tc.first && tc.passive {
+				check := sched.prependTasks[0]
+				sched.prependTasks = nil
+				if check.ts.Sub(start) != 10*time.Millisecond {
+					t.Fatalf("%s: wrong startup interval", tc.name)
+				}
+				time.Sleep(time.Until(check.ts))
+				check.execute()
+			}
+			if tc.want == 0 {
+				if len(sched.prependTasks) != 0 {
+					t.Fatal("rescheduled a closed session")
+				}
+				continue
+			}
+			if len(sched.prependTasks) != 1 || sched.prependTasks[0].ts.Sub(start) != time.Duration(tc.want)*time.Millisecond {
+				t.Fatalf("%s: expected one tick at %d ms", tc.name, tc.want)
+			}
+		}
+	})
+}
+
 func TestManualPacedFECExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		k := NewKCP(1, func([]byte, int) {})

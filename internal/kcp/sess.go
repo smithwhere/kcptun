@@ -258,7 +258,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 	}
 
 	// start per-session updater
-	SystemTimedSched.Put(sess.update, time.Now())
+	SystemTimedSched.Put(func() { sess.updateOnce(SystemTimedSched, true) }, time.Now())
 
 	currestab := atomic.AddUint64(&DefaultSnmp.CurrEstab, 1)
 	maxconn := atomic.LoadUint64(&DefaultSnmp.MaxConn)
@@ -675,7 +675,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 		s.kcp.resetTimeoutBudget()
 		s.kcp.fecAckLimit = 0
 	}
-	p := manualPacing{rate: bytesPerSecond, overhead: s.headerSize}
+	p := manualPacing{rate: bytesPerSecond, overhead: s.headerSize, limiter: limiter, queue: s.chPostProcessing}
 	if aead, ok := s.block.(*aeadCrypt); ok {
 		p.overhead += aead.Overhead()
 	}
@@ -917,6 +917,10 @@ func (s *UDPSession) waitForPacing(limiter *rate.Limiter, n int) bool {
 
 // sess update to trigger protocol
 func (s *UDPSession) update() {
+	s.updateOnce(SystemTimedSched, false)
+}
+
+func (s *UDPSession) updateOnce(sched *TimedSched, first bool) {
 	select {
 	case <-s.die:
 	default:
@@ -930,8 +934,23 @@ func (s *UDPSession) update() {
 			s.notifyWriteEvent()
 		}
 		s.mu.Unlock()
-		// self-synchronized timed scheduling
-		SystemTimedSched.Put(s.update, time.Now().Add(time.Duration(interval)*time.Millisecond))
+		now := time.Now()
+		// The first flush can precede AcceptKCP and SetNoDelay. Recheck
+		// the default interval once at the earliest possible ACK tick.
+		// Keep a single timer chain and preserve the original time base.
+		if first && s.l != nil && interval == IKCP_INTERVAL {
+			sched.Put(func() {
+				if s.isClosed() {
+					return
+				}
+				s.mu.Lock()
+				tick := min(s.kcp.interval, uint32(IKCP_INTERVAL))
+				s.mu.Unlock()
+				sched.Put(s.update, now.Add(time.Duration(tick)*time.Millisecond))
+			}, now.Add(time.Duration(ClampInterval(0))*time.Millisecond))
+			return
+		}
+		sched.Put(s.update, now.Add(time.Duration(interval)*time.Millisecond))
 	}
 }
 

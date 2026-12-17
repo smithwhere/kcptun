@@ -459,8 +459,11 @@ minimum RTT, the paced limits are 191 packets at 64 KiB and 382 at
 
 At the initial paced window, a busy FEC sender can take that startup
 step after a clean half-window of ACKs (at least 16 segments) if three
-quarters of the window are still outstanding. Peer credit, a minimum RTT
-above 8 ms and the same stable RTT and pacing limits apply.
+quarters of the window are still outstanding. One retry is also allowed
+if the ACKs cover at least one group of data shards. This keeps a late
+ACK for the last small write from stalling a new transfer. Peer credit,
+a minimum RTT above 8 ms and the same stable RTT and pacing limits apply.
+Local queue drops and recent backoff still prevent the early probe.
 
 At 128 KiB to below 1 MiB, a busy client can skip the intermediate
 256-packet step and grow up to threefold. This requires the same clean
@@ -672,9 +675,16 @@ can delay recovery of additional genuine losses. ACK-driven retries and
 new data bypass this wait.
 
 Without FEC, a fully automatic sender with at least 1 MiB of socket
-budget, at least 32 segments in flight and a smoothed RTT above 8 ms
-allows the two probes half a smoothed RTT (up to 24 ms). Cumulative
-ACKs shorten the wait as the flight drains. On these sockets or on
+budget and a smoothed RTT above 8 ms gives two probes half a smoothed
+RTT (up to 24 ms) for 32 or more segments in flight. At 64 or more
+segments, at the original rate and without recent backoff, it sends
+one probe immediately and a second after one smoothed
+RTT (up to 32 ms). The remaining timeouts can wait up to 64 ms in total
+before draining in batches. This avoids repeating a whole flight while
+delayed cumulative ACKs arrive, at the cost of a longer wait for other
+real losses without ACK progress. Fewer than four remaining segments
+shorten the staggered wait. ACK-driven retries bypass it.
+On these sockets or on
 paced FEC sockets with 64 KiB to below 1 MiB, a busy first transmission
 with at least 16 segments in flight can get up to 16 ms more than its
 base RTO for a delayed ACK batch. Fast retries and repeated timeouts
@@ -707,10 +717,13 @@ ACK-driven retry after at least 16 ACKs and one group of data shards.
 A full window at the usual sparse ratio can still probe. This requires
 peer credit, a minimum RTT above 8 ms and a smoothed RTT no more than
 25% above that minimum. With the same RTT and credit conditions, at
-least half the window still outstanding and at least two groups
-acknowledged, a window at or below its starting size can also tolerate
-occasional timeouts. One retry after half a window can permit growth
-at the starting rate. Repeated losses still reduce the limits.
+least half the window still outstanding and ACKs covering at least
+16 segments and one data group, a window at or below its starting size
+can also tolerate occasional timeouts. One retry after half a window
+can permit growth at the starting rate. Above the starting window and
+within the normal role limit, a busy sender can hold on a single timeout
+after a full window of ACKs covering at least 64 segments. Repeated
+losses still reduce the limits.
 
 Without FEC, a fully automatic sender with at least 1 MiB of budget
 and the same stable RTT and credit can hold a busy window with at most
@@ -779,7 +792,12 @@ The larger serialization estimate above still applies.
 When cumulative ACKs retire half of a previously extended flight, the
 sender rechecks the remaining bytes separately from later writes. On
 the first transmission without FEC it allows one more outbound drain
-and an ACK interval. With parity or on a retry it allows the longer of
+and an ACK interval. For the last one or two segments it can instead
+allow for reordering using the greater of two ACK ticks, the minimum
+RTO and the observed RTT variation. This requires an open peer window,
+an empty output queue and enough tokens for the tail, its retry and
+pending refills. The original base RTO and the rate limiter still
+apply. With parity or on a retry it allows the longer of
 a paced round trip and the segment's RTO. When later writes are queued,
 an FEC sender also allows one smoothed RTT for repair. These checks only
 shorten an extended deadline. Duplicate ACKs and later writes cannot
@@ -790,6 +808,11 @@ any extended deadlines.
 Explicit rates range from `0` to `4294967295` bytes/s. For example,
 `--ratelimit 1048576` specifies 1 MiB/s. Out-of-range positive values are
 rejected. With `--pprof`, profiling is available only at `127.0.0.1:6060`.
+
+If the first server update runs before the application sets the session
+interval, the scheduler rechecks the default 100 ms delay once at 10 ms.
+This lets a shorter interval take effect for the first ACK cycle.
+Subsequent updates use the configured interval as usual.
 
 To build and exercise both endpoints on loopback, run
 `go test -mod=vendor -count=1 -tags=integration ./tests`. The CI jobs run the
