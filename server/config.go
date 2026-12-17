@@ -32,6 +32,7 @@ type Config struct {
 	std.BaseConfig        // Embed shared configuration
 	Listen         string `json:"listen"`
 	Target         string `json:"target"`
+	Conn           int    `json:"conn,omitempty"` // Legacy JSON only. The client controls the session count.
 }
 
 func parseJSONConfig(config *Config, path string) error {
