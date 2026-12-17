@@ -457,6 +457,11 @@ peer credit and one paced RTT. At a 1350-byte MTU, 10+3 FEC and 40 ms
 minimum RTT, the paced limits are 191 packets at 64 KiB and 382 at
 128 KiB. The pacing rate and burst stay unchanged.
 
+At the initial paced window, a busy FEC sender can take that startup
+step after a clean half-window of ACKs (at least 16 segments) if three
+quarters of the window are still outstanding. Peer credit, a minimum RTT
+above 8 ms and the same stable RTT and pacing limits apply.
+
 At 128 KiB to below 1 MiB, a busy client can skip the intermediate
 256-packet step and grow up to threefold. This requires the same clean
 interleaved traffic, at least three quarters of the window still in
@@ -492,7 +497,13 @@ within the role's default window. Manual rates remain fixed.
 
 With both controls automatic and at least 1 MiB of socket budget, a busy
 path with a minimum RTT above 8 ms can grow past the initial client limit.
-Each probe needs a full window of ACKs and normally doubles the window.
+Probes normally require a full window of ACKs and double the window.
+Without FEC the first probe can run after one eighth of the window
+(at least 16 ACKs) with half the window still outstanding, a clean
+sample and a smoothed RTT within 25% of its minimum. Above 8 ms of
+smoothed RTT the receiver flushes at eight ACKs, on the first gap and
+every four ACKs while a gap remains. This costs extra ACK datagrams
+but bounds how many selective ACKs one dropped datagram can erase.
 With FEC and delayed ACKs, the sender can probe on ACK arrival. It can
 triple the window when the minimum RTT exceeds eight update intervals and
 at least half the window is still in flight, or exceeds two intervals
@@ -660,6 +671,16 @@ retires its budget even when new data has filled the window. These limits
 can delay recovery of additional genuine losses. ACK-driven retries and
 new data bypass this wait.
 
+Without FEC, a fully automatic sender with at least 1 MiB of socket
+budget, at least 32 segments in flight and a smoothed RTT above 8 ms
+allows the two probes half a smoothed RTT (up to 24 ms). Cumulative
+ACKs shorten the wait as the flight drains. On these sockets or on
+paced FEC sockets with 64 KiB to below 1 MiB, a busy first transmission
+with at least 16 segments in flight can get up to 16 ms more than its
+base RTO for a delayed ACK batch. Fast retries and repeated timeouts
+bypass that allowance. Only the first ACK of an outstanding transmission
+can supply a new RTT sample.
+
 The sender checks for KCP retransmissions and local send queue drops every
 two smoothed round trips, bounded to 100 ms through 1 s. If the only
 retries are fast or early retransmissions, at most one per 32 newly
@@ -685,8 +706,19 @@ session at its initial pacing rate can hold both limits on a single
 ACK-driven retry after at least 16 ACKs and one group of data shards.
 A full window at the usual sparse ratio can still probe. This requires
 peer credit, a minimum RTT above 8 ms and a smoothed RTT no more than
-25% above that minimum. A timeout or local queue drop still cuts both
-limits.
+25% above that minimum. With the same RTT and credit conditions, at
+least half the window still outstanding and at least two groups
+acknowledged, a window at or below its starting size can also tolerate
+occasional timeouts. One retry after half a window can permit growth
+at the starting rate. Repeated losses still reduce the limits.
+
+Without FEC, a fully automatic sender with at least 1 MiB of budget
+and the same stable RTT and credit can hold a busy window with at most
+one retry per eight ACKs and one timeout per 16 ACKs. Growth still
+requires a full window with no timeout and at most one retry per 32 ACKs.
+Both this sender and the smaller paced sockets can hold after one
+isolated timeout with 1–15 ACKs and a clean preceding interval.
+Local queue drops always take precedence.
 
 With FEC, both controls automatic and a buffer budget of at least 1 MiB,
 the sender can allow for a repair that races a retransmission timer.
@@ -738,9 +770,13 @@ the estimated time to send outstanding data and receive acknowledgments
 from a similarly paced peer. This estimate includes framing and average
 parity overhead. It is capped at 60 seconds from the last transmission.
 It can delay timeout recovery for a real loss under a low rate cap.
-If a cumulative ACK leaves just the tail, the sender can shorten an
-extended deadline to one more paced round trip or the segment's current
-RTO, whichever is longer. Duplicate ACKs cannot extend that deadline.
+When cumulative ACKs retire half of a previously extended flight, the
+sender rechecks the remaining bytes separately from later writes. On
+the first transmission without FEC it allows one more outbound drain
+and an ACK interval. With parity or on a retry it allows the longer of
+a paced round trip and the current RTO. These checks only shorten an
+extended deadline. Duplicate ACKs and later writes cannot postpone a
+shortened deadline.
 ACK-driven retries remain available. Setting the rate to zero clears
 any extended deadlines.
 
@@ -775,6 +811,11 @@ The bandwidth overhead can be calculated as: `parityshard / datashard`.
 For the default setting (10 data, 3 parity), the overhead is 30%.
 
 Shard counts must be nonnegative. When FEC is enabled, data and parity shard counts must total at most 256. Invalid settings are rejected at startup.
+
+JSON configuration must be valid UTF-8. A UTF-16 surrogate escape needs
+its matching partner. A parse failure reports the byte offset for an
+unpaired surrogate without disclosing the value. Startup reports parse
+errors on stderr and copies them to an explicit CLI `--log` file.
 
 `--mtu` is limited to 1500 bytes and must leave at least 50 bytes after encryption and FEC overhead. With the default AES encryption and FEC, the minimum is 78 bytes. Invalid MTU settings are rejected instead of silently using the default.
 
@@ -923,7 +964,7 @@ type Snmp struct {
     OutPkts          uint64 // outgoing packets count
     InSegs           uint64 // incoming KCP segments
     OutSegs          uint64 // outgoing KCP segments
-    InBytes          uint64 // UDP bytes received
+    InBytes          uint64 // Accepted datagram bytes, including encryption overhead
     OutBytes         uint64 // UDP bytes sent
     RetransSegs      uint64 // accumulated retransmitted segments
     FastRetransSegs  uint64 // accumulated fast retransmitted segments

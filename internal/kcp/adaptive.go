@@ -86,11 +86,15 @@ type manualPacing struct {
 	rate         uint32
 	overhead     int
 	data, parity int
+	remaining    int // slots from the extended flight, excluding later writes
+	recheck      int // revisit extended deadlines when the flight halves
+	pending      int // latest extension including refills
 }
 
 // A new pacing policy invalidates deadlines extended under the old policy.
 func (k *KCP) clearPacingDeadlines() {
 	for seg := range k.snd_buf.ForEach {
+		seg.trimmed = false
 		if seg.acked == 0 && seg.xmit != 0 && _itimediff(seg.resendts, seg.ts+seg.rto) > 0 {
 			seg.resendts = seg.ts + seg.rto
 			k.scanValid = false
@@ -109,20 +113,25 @@ func (k *KCP) setManualPacing(p manualPacing) {
 // flight and a similarly paced return path, plus one ACK interval.
 // Anchor the deadline to the original send even if more data arrives.
 func (k *KCP) pacedRTO() uint32 {
-	p := k.manual
-	var bytes uint64
-	count := 0
-	for seg := range k.snd_buf.ForEach {
-		if seg.acked == 0 {
-			count++
-			bytes += uint64(len(seg.data) + IKCP_OVERHEAD + p.overhead)
-		}
-	}
+	count, bytes := k.pacedFlightSize(k.snd_buf.Len())
 	// A lone gap has no competing flight. Keep its normal loss timer.
-	if count < 2 || p.rate == 0 {
+	if count < 2 || k.manual.rate == 0 {
 		return 0
 	}
-	return p.delay(bytes, k.interval)
+	return k.manual.delay(bytes, k.interval)
+}
+
+func (k *KCP) pacedFlightSize(n int) (int, uint64) {
+	var bytes uint64
+	count := 0
+	for i := range n {
+		seg := k.snd_buf.at(i)
+		if seg.acked == 0 {
+			count++
+			bytes += uint64(len(seg.data) + IKCP_OVERHEAD + k.manual.overhead)
+		}
+	}
+	return count, bytes
 }
 
 func (p manualPacing) delay(bytes uint64, interval uint32) uint32 {
@@ -133,23 +142,44 @@ func (p manualPacing) delay(bytes uint64, interval uint32) uint32 {
 	return uint32(min(uint64(IKCP_RTO_MAX), ms+min(ms, uint64(interval))))
 }
 
-// A cumulative ACK can remove the entire paced flight except its tail.
-// Revisit only an extended deadline. Leave one more paced round trip for
-// that last segment, including the normal retransmission backoff.
-func (k *KCP) trimPacedTail() {
-	p := k.manual
-	if p.rate == 0 || k.snd_buf.Len() != 1 {
+// A cumulative ACK may leave several tail losses on a much larger
+// flight's deadline. Recompute only after at least half the slots retire,
+// so a sequence of single ACKs takes linear work as the flight drains.
+func (k *KCP) trimPacedTail(retired int) {
+	p := &k.manual
+	p.remaining = max(0, p.remaining-retired)
+	p.pending = max(0, p.pending-retired)
+	if p.remaining == 0 {
+		// A later write may itself have timed out before this ACK.
+		// Switch batches only when the original one has drained.
+		p.remaining, p.recheck = p.pending, p.pending
+	}
+	n := p.remaining
+	if n == 0 || n > p.recheck {
 		return
 	}
-	seg := k.snd_buf.at(0)
-	if seg.acked != 0 || seg.xmit == 0 || _itimediff(seg.resendts, seg.ts+seg.rto) <= 0 {
-		return
-	}
-	bytes := uint64(len(seg.data) + IKCP_OVERHEAD + p.overhead)
-	deadline := currentMs() + max(seg.rto, p.delay(bytes, k.interval))
-	if _itimediff(seg.resendts, deadline) > 0 {
-		seg.resendts = deadline
-		k.scanValid = false
+	p.recheck = n / 2
+	_, bytes := k.pacedFlightSize(n)
+	now := currentMs()
+	roundTrip := p.delay(bytes, k.interval)
+	// A fresh cumulative ACK has already traversed the return path.
+	// Without parity to wait for, allow one outbound drain and an ACK tick.
+	ms := (1000*bytes + uint64(p.rate) - 1) / uint64(p.rate)
+	drain := uint32(min(uint64(IKCP_RTO_MAX), ms+uint64(k.interval)))
+	for i := range n {
+		seg := k.snd_buf.at(i)
+		if seg.acked != 0 || seg.xmit == 0 || _itimediff(seg.resendts, seg.ts+seg.rto) <= 0 {
+			continue
+		}
+		wait := drain
+		if p.parity != 0 || seg.xmit > 1 {
+			wait = max(seg.rto, roundTrip)
+		}
+		if deadline := now + wait; _itimediff(seg.resendts, deadline) > 0 {
+			seg.resendts = deadline
+			seg.trimmed = true
+			k.scanValid = false
+		}
 	}
 }
 
@@ -211,11 +241,19 @@ func (k *KCP) initialRTO(flight int) uint32 {
 // A second check can never move the cap. Fast retries bypass this path.
 func (k *KCP) flightRTO(seg *segment, flight int) uint32 {
 	a := k.timeouts.pacing
-	if seg.xmit != 1 || a == nil || !a.uncappedFEC(k) || k.rmt_wnd == 0 ||
-		flight < 2*a.dataShards || k.rx_srtt <= 8 {
+	if seg.xmit != 1 || a == nil || k.rmt_wnd == 0 || k.rx_srtt <= 8 {
 		return 0
 	}
-	return min(k.rx_rto, seg.rto+min(seg.rto, 100))
+	if a.uncappedFEC(k) && flight >= 2*a.dataShards {
+		return min(k.rx_rto, seg.rto+min(seg.rto, 100))
+	}
+	// An ACK batch can miss the first expiry by a scheduling tick.
+	// Bound the wait from the original send, even across timer scans.
+	if flight >= 16 && (a.uncappedPlain(k) || a.probeLimit > 0 && k.fecAckLimit > 0) {
+		rtt := uint32(k.rx_srtt)
+		return min(IKCP_RTO_MAX, seg.rto+16, rtt+min(rtt/2, 16)+min(k.interval, 10))
+	}
+	return 0
 }
 
 // Return zero to send now or the time until a deferred retry in milliseconds.
@@ -234,6 +272,12 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 		b.tick, b.used, b.probes = now, 1, 2
 		b.remaining = 0
 		b.wait = min(shortWait, uint32(max(0, srtt))/4)
+		// Without parity a missing cumulative ACK can expire a whole
+		// batch. Give the two probes half an RTT before draining it.
+		if b.pacing.unlimited && b.pacing.dataShards == 0 && flight >= 32 && srtt > 8 {
+			b.wait = min(24, uint32(srtt)/2)
+			b.remaining = flight
+		}
 		groups := 4
 		if b.pacing.unlimited {
 			groups = 2
@@ -255,8 +299,13 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 		}
 		return 0
 	}
-	// Drop the extra wait if a cumulative ACK leaves less than a pair.
-	if b.wait > shortWait && flight < 2*b.pacing.dataShards {
+	// Drop the extra wait when cumulative ACKs leave a small tail.
+	if b.remaining > 0 && b.pacing.dataShards == 0 && b.remaining < 32 {
+		b.wait = min(b.wait, shortWait, uint32(max(0, srtt))/4)
+		if b.remaining == 1 {
+			b.wait = 0
+		}
+	} else if b.wait > shortWait && flight < 2*b.pacing.dataShards {
 		b.wait, b.probes = shortWait, 2
 	}
 	if elapsed < b.wait {
@@ -279,7 +328,7 @@ func (b *timeoutBudget) delay(now uint32, flight int, srtt int32) uint32 {
 	// Spread the drain of a large FEC flight over up to 32 slots.
 	// A late wakeup must not release the entire window again.
 	slots := 16
-	if b.remaining > 0 {
+	if b.remaining > 0 && b.pacing.dataShards > 0 {
 		slots = 32
 	}
 	if b.used >= max(2, (flight+slots-1)/slots) {
@@ -496,6 +545,24 @@ func (a *sendControl) cleanFlight(k *KCP) bool {
 		k.retransmits == a.retransmits && k.snd_buf.Len() >= int((k.snd_wnd+1)/2)
 }
 
+// An isolated gap can pin UNA for an entire RTT. Allow a single
+// earlier probe at the starting window if the sender is still busy.
+// Later probes require a full window as usual.
+func (a *sendControl) startupProbe(k *KCP, acked uint32) bool {
+	if k.timeouts.pacing != a || k.snd_wnd != a.baseWindow || k.rmt_wnd <= k.snd_wnd || acked < 16 {
+		return false
+	}
+	if a.uncappedPlain(k) && a.longWindow > k.snd_wnd {
+		return acked >= k.snd_wnd/8 && a.cleanFlight(k)
+	}
+	return a.probeLimit > 0 && k.fecAckLimit > 0 && a.dataShards > 0 &&
+		acked >= (k.snd_wnd+1)/2 && k.snd_buf.Len() >= int(k.snd_wnd-k.snd_wnd/4) && a.cleanFlight(k)
+}
+
+func (a *sendControl) uncappedPlain(k *KCP) bool {
+	return a.unlimited && a.dataShards == 0 && k.fecAckLimit == 0
+}
+
 func (a *sendControl) uncappedFEC(k *KCP) bool {
 	return a.unlimited && a.dataShards > 0 && k.fecAckLimit > 0
 }
@@ -539,12 +606,12 @@ func (a *sendControl) longLimit(k *KCP) uint32 {
 // does not increase the window. The token bucket's burst stays unchanged.
 func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
 	current, rtt := k.snd_wnd, k.minRTT
-	// Beyond the role's normal limit require a full window of progress and
-	// peer credit. The KCP sender also applies the live peer window.
+	// Beyond the role's normal limit require peer credit and normally
+	// a full window of progress, except for the first busy probe.
 	if a.pacer != nil && a.longWindow >= a.maxWindow && a.speed == a.baseRate &&
 		rtt > 8 && current >= a.maxWindow && !a.hadLoss {
 		limit := a.longLimit(k)
-		if acked >= current && limit > current {
+		if (acked >= current || a.startupProbe(k, acked)) && limit > current {
 			// A shorter path needs stronger evidence of demand before
 			// trying the extra window. All three ceilings still apply.
 			long := rtt > int32(8*k.interval)
@@ -583,7 +650,8 @@ func (a *sendControl) growWindow(k *KCP, acked uint32, fast bool) uint32 {
 		step = current
 		// Skip one startup step for a busy paced pair. The peer and
 		// paced flight estimate bound this even below the role limit.
-		if a.probeLimit > 0 && acked >= current && k.interleavedFEC() && a.cleanFlight(k) && k.rmt_wnd > 2*current {
+		if a.probeLimit > 0 && k.rmt_wnd > 2*current &&
+			(acked >= current && k.interleavedFEC() && a.cleanFlight(k) || a.startupProbe(k, acked)) {
 			step = min(k.rmt_wnd-current, 3*current)
 		}
 	} else if acked >= current {
@@ -623,11 +691,37 @@ func (s *UDPSession) feedback(acked uint32) sendFeedback {
 	}
 	sparse := retries <= uint64(acked)/32
 
-	healthyFEC := e != nil && k.timeouts.pacing == a && k.rmt_wnd != 0 &&
-		k.minRTT > 8 && k.rx_srtt <= k.minRTT+k.minRTT/4
+	// A busy stream with a steady RTT can lose a single ACK batch or a
+	// recovery packet. Don't repeatedly halve an active window for isolated
+	// losses. Keep the normal backoff for idle, stalled or congested paths.
+	steady := k.timeouts.pacing == a && k.rmt_wnd > 0 && k.minRTT > 8 &&
+		k.rx_srtt > 0 && k.rx_srtt <= k.minRTT+k.minRTT/4
+	if steady && (a.probeLimit > 0 || a.uncappedPlain(k)) {
+		// An isolated timeout in interactive traffic is not evidence
+		// that the next bulk write has already filled a queue.
+		if !a.hadLoss && retries == 1 && timeouts == 1 && acked > 0 && acked < 16 {
+			return sendHold
+		}
+		busy := k.snd_buf.Len() >= int((k.snd_wnd+1)/2)
+		if busy && a.uncappedPlain(k) && retries <= uint64(acked)/8 && timeouts <= uint64(acked)/16 {
+			if sparse && timeouts == 0 && acked >= k.snd_wnd {
+				return sendProgress
+			}
+			return sendHold
+		}
+		if busy && e != nil && k.snd_wnd <= a.baseWindow && acked >= uint32(2*e.dataShards) &&
+			retries <= uint64(acked)/16 && timeouts > 0 && timeouts <= max(1, uint64(acked)/32) {
+			if retries == 1 && acked >= (k.snd_wnd+1)/2 && a.speed == a.baseRate && !a.hadLoss {
+				return sendProgress
+			}
+			return sendHold
+		}
+	}
+
+	healthyFEC := e != nil && steady
 	// A small paced window can straddle two feedback periods. Allow
 	// one selective retry after half a sample, but only grow on a full
-	// window at the normal sparse ratio. Never mask a timeout here.
+	// window at the normal sparse ratio.
 	if healthyFEC && a.probeLimit > 0 && a.speed == a.baseRate && timeouts == 0 &&
 		acked >= uint32(max(16, e.dataShards)) && retries <= max(1, uint64(acked)/32) {
 		if sparse && acked >= k.snd_wnd {
@@ -682,7 +776,7 @@ func (s *UDPSession) adjustSend(now time.Time) {
 		window = a.growWindow(k, acked, fast)
 	}
 	probeRate := fast && a.speed < a.probeLimit
-	probeWindow := busy && window > k.snd_wnd && (rtt > 8 || fast && a.unlimited)
+	probeWindow := window > k.snd_wnd && (busy || a.startupProbe(k, acked)) && (rtt > 8 || fast && a.unlimited)
 	earlyProbe := !loss && !a.hadLoss && a.speed >= a.baseRate && k.snd_wnd >= a.baseWindow &&
 		(probeRate || probeWindow)
 	if !earlyProbe && now.Before(a.next) {

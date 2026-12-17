@@ -212,7 +212,7 @@ func (dec *fecDecoder) decode(in fecPacket) (recovered [][]byte) {
 		autoPS := dec.autoTune.FindPeriod(false)
 
 		// validate the auto-tuned parameters
-		if autoDS > 0 && autoPS > 0 && autoDS+autoPS < 256 {
+		if autoDS > 0 && autoPS > 0 && autoDS+autoPS <= 256 {
 			if autoDS != dec.dataShards || autoPS != dec.parityShards {
 				// apply the new FEC parameters
 				dec.dataShards = autoDS
