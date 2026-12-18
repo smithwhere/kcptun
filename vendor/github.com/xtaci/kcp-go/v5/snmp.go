@@ -182,14 +182,13 @@ func (s *Snmp) Copy() *Snmp {
 	return d
 }
 
-// Reset values to zero
+// Reset cumulative counters. Live session gauges are maintained by deltas.
 func (s *Snmp) Reset() {
 	atomic.StoreUint64(&s.BytesSent, 0)
 	atomic.StoreUint64(&s.BytesReceived, 0)
 	atomic.StoreUint64(&s.MaxConn, 0)
 	atomic.StoreUint64(&s.ActiveOpens, 0)
 	atomic.StoreUint64(&s.PassiveOpens, 0)
-	atomic.StoreUint64(&s.CurrEstab, 0)
 	atomic.StoreUint64(&s.InErrs, 0)
 	atomic.StoreUint64(&s.InCsumErrors, 0)
 	atomic.StoreUint64(&s.KCPInErrors, 0)
@@ -210,9 +209,6 @@ func (s *Snmp) Reset() {
 	atomic.StoreUint64(&s.FECRecovered, 0)
 	atomic.StoreUint64(&s.FECShardSet, 0)
 	atomic.StoreUint64(&s.FECShardMin, 0)
-	atomic.StoreUint64(&s.RingBufferSndQueue, 0)
-	atomic.StoreUint64(&s.RingBufferRcvQueue, 0)
-	atomic.StoreUint64(&s.RingBufferSndBuffer, 0)
 	atomic.StoreUint64(&s.OOBPackets, 0)
 	atomic.StoreUint64(&s.UDPRecvDrops, 0)
 	atomic.StoreUint64(&s.PostQueueDrops, 0)
@@ -223,4 +219,25 @@ var DefaultSnmp *Snmp
 
 func init() {
 	DefaultSnmp = newSnmp()
+}
+
+// Each live session owns one snapshot, serialized by UDPSession.mu.
+// Add only changes, so an idle session cannot overwrite another's backlog.
+type queueGauges struct {
+	send, receive, inflight int
+}
+
+func (q *queueGauges) update(s *Snmp, send, receive, inflight int) {
+	if send != q.send {
+		atomic.AddUint64(&s.RingBufferSndQueue, uint64(send-q.send))
+		q.send = send
+	}
+	if receive != q.receive {
+		atomic.AddUint64(&s.RingBufferRcvQueue, uint64(receive-q.receive))
+		q.receive = receive
+	}
+	if inflight != q.inflight {
+		atomic.AddUint64(&s.RingBufferSndBuffer, uint64(inflight-q.inflight))
+		q.inflight = inflight
+	}
 }

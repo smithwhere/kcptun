@@ -18,7 +18,7 @@ func TestSharedCipherConcurrentInPlace(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 512 {
+			for i := 0; i < 512; i++ {
 				got := input
 				c.Encrypt(got[:], got[:])
 				if got != want {

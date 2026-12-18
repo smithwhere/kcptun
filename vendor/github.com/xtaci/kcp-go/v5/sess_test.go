@@ -62,3 +62,19 @@ func TestConversationIDFailure(t *testing.T) {
 		t.Fatalf("NewConn2 with no randomness returned session=%t, err=%v", s != nil, err)
 	}
 }
+
+func TestAggregateQueueGauges(t *testing.T) {
+	var a, b queueGauges
+	var stats Snmp
+	a.update(&stats, 2, 3, 4)
+	b.update(&stats, 1, 1, 1)
+	stats.Reset()
+	b.update(&stats, 0, 0, 0)
+	if stats.RingBufferSndQueue != 2 || stats.RingBufferRcvQueue != 3 || stats.RingBufferSndBuffer != 4 {
+		t.Fatal("idle peer changed another session's queue depths")
+	}
+	a.update(&stats, 0, 0, 0)
+	if stats.RingBufferSndQueue|stats.RingBufferRcvQueue|stats.RingBufferSndBuffer != 0 {
+		t.Fatal("closed connection contributed queue depth")
+	}
+}

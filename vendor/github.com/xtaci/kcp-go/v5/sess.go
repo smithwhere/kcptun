@@ -238,6 +238,8 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 		}
 	})
 
+	sess.kcp.queues = new(queueGauges)
+
 	// Set Default MTU
 	if !sess.SetMtu(IKCP_MTU_DEF) {
 		panic("Overhead too large")
@@ -347,7 +349,7 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 		}
 		// make sure write do not overflow the max sliding window on both side
 		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if waitsnd < int(s.kcp.sendWindow()) {
 			// transmit all data sequentially, make sure every packet size is within 'mss'
 			for _, b := range v {
 				n += len(b)
@@ -364,7 +366,7 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 			}
 
 			waitsnd = s.kcp.WaitSnd()
-			if waitsnd >= int(s.kcp.snd_wnd) || !s.writeDelay {
+			if waitsnd >= int(s.kcp.sendWindow()) || !s.writeDelay {
 				// put the packets on wire immediately if the inflight window is full
 				// or if we've specified write no delay(NO merging of outgoing bytes)
 				// we don't have to wait until the periodical update() procedure uncorks.
@@ -414,6 +416,10 @@ func (s *UDPSession) Close() error {
 			s.kcp.incr = s.kcp.mss
 		}
 		s.kcp.flush(IKCP_FLUSH_FULL)
+		if q := s.kcp.queues; q != nil {
+			q.update(DefaultSnmp, 0, 0, 0)
+			s.kcp.queues = nil
+		}
 		close(s.die)
 		close(s.chPostProcessing)
 		s.mu.Unlock()
@@ -606,7 +612,11 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 		limiter = rate.NewLimiter(rate.Limit(bytesPerSecond), maxBatchSize*mtuLimit)
 	}
 
+	s.mu.Lock()
+	s.kcp.pacing = pacingWindow{rate: bytesPerSecond}
+	s.kcp.updatePacing()
 	s.rateLimiter.Store(limiter)
+	s.mu.Unlock()
 }
 
 // SetLogger configures the kcp trace logger
@@ -781,7 +791,7 @@ func (s *UDPSession) update() {
 		s.mu.Lock()
 		interval := s.kcp.flush(IKCP_FLUSH_FULL)
 		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if waitsnd < int(s.kcp.sendWindow()) {
 			s.notifyWriteEvent()
 		}
 		s.mu.Unlock()
@@ -1050,7 +1060,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		// to notify the writers if the window size allows to send more packets
 		// and the remote window size is not full.
 		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if waitsnd < int(s.kcp.sendWindow()) {
 			s.notifyWriteEvent()
 		}
 
@@ -1079,7 +1089,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		}
 
 		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if waitsnd < int(s.kcp.sendWindow()) {
 			s.notifyWriteEvent()
 		}
 		return
