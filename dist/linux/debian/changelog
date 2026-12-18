@@ -1,3 +1,10 @@
+kcptun (20261218-1) UNRELEASED; urgency=medium
+
+  * 更新至 v20261218，修复会话恢复、限速重传、SM4 并发和原始 TCP 回包问题。
+  * 改进配置校验、日志和多会话队列统计，新增可选的逐流窗口和乱序等待。
+
+ -- kcptun contributors <noreply@users.noreply.github.com>  Fri, 18 Dec 2026 14:18:00 +0800
+
 kcptun (20261213-1) UNRELEASED; urgency=medium
 
   * Align the package version with v20261213.
