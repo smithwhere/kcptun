@@ -60,6 +60,25 @@ jobs:
         run: |
           go build -mod=vendor -o /tmp/kcptun-audit-client ./client
           go build -mod=vendor -o /tmp/kcptun-audit-server ./server
+      - name: Build a Linux pair for PR throughput and recovery comparisons
+        if: github.event_name == 'pull_request'
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p "$RUNNER_TEMP/transport"
+          for role in client server; do
+            go build -mod=vendor -trimpath -ldflags "-s -w -X main.VERSION=pr-$GITHUB_SHA" -o "$RUNNER_TEMP/transport/$role" "./$role"
+          done
+          cd "$RUNNER_TEMP/transport"
+          sha256sum client server > SHA256SUMS
+      - name: Retain test binaries for one day
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: transport-linux-amd64
+          path: ${{ runner.temp }}/transport/
+          retention-days: 1
+          if-no-files-found: error
       - name: Invalid configuration integration tests
         run: python3 tests/test_invalid_config.py --client /tmp/kcptun-audit-client --server /tmp/kcptun-audit-server
       - name: TCP EOF and QPP integration tests

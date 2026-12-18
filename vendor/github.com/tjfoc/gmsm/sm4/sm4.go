@@ -32,8 +32,6 @@ type SM4Key []byte
 // Cipher is an instance of SM4 encryption.
 type Sm4Cipher struct {
 	subkeys []uint32
-	block1  []uint32
-	block2  []byte
 }
 
 // sm4密钥参量
@@ -177,12 +175,12 @@ func permuteFinalBlock(b []byte, block []uint32) {
 }
 
 //修改后的加密核心函数
-func cryptBlock(subkeys []uint32, b []uint32, r []byte, dst, src []byte, decrypt bool) {
-	permuteInitialBlock(b, src)
+func cryptBlock(subkeys []uint32, dst, src []byte, decrypt bool) {
+	// A full-duplex connection may use one cipher from both directions.
+	// Keep the expanded key immutable and all scratch space on the stack.
+	var b [4]uint32
+	permuteInitialBlock(b[:], src)
 
-	// bounds check elimination in major encryption loop
-	// https://go101.org/article/bounds-check-elimination.html
-	_ = b[3]
 	if decrypt {
 		for i := 0; i < 8; i++ {
 			s := subkeys[31-4*i-3 : 31-4*i-3+4]
@@ -209,8 +207,7 @@ func cryptBlock(subkeys []uint32, b []uint32, r []byte, dst, src []byte, decrypt
 		}
 	}
 	b[0], b[1], b[2], b[3] = b[3], b[2], b[1], b[0]
-	permuteFinalBlock(r, b)
-	copy(dst, r)
+	permuteFinalBlock(dst, b[:])
 }
 
 func generateSubKeys(key []byte) []uint32 {
@@ -235,8 +232,6 @@ func NewCipher(key []byte) (cipher.Block, error) {
 	}
 	c := new(Sm4Cipher)
 	c.subkeys = generateSubKeys(key)
-	c.block1 = make([]uint32, 4)
-	c.block2 = make([]byte, 16)
 	return c, nil
 }
 
@@ -245,13 +240,13 @@ func (c *Sm4Cipher) BlockSize() int {
 }
 
 func (c *Sm4Cipher) Encrypt(dst, src []byte) {
-	cryptBlock(c.subkeys, c.block1, c.block2, dst, src, false)
+	cryptBlock(c.subkeys, dst, src, false)
 }
 
 
 
 func (c *Sm4Cipher) Decrypt(dst, src []byte) {
-	cryptBlock(c.subkeys, c.block1, c.block2, dst, src, true)
+	cryptBlock(c.subkeys, dst, src, true)
 }
 
 
