@@ -89,24 +89,7 @@ func dialContext(ctx context.Context, config *Config, block kcp.BlockCrypt) (*kc
 			return nil, errors.Wrap(err, "tcpraw.Dial()")
 		}
 
-		udpaddr, err := net.ResolveUDPAddr("udp", remoteAddr)
-		if err != nil {
-			conn.Close()
-			return nil, errors.WithStack(err)
-		}
-
-		var convid uint32
-		if err := binary.Read(rand.Reader, binary.LittleEndian, &convid); err != nil {
-			conn.Close()
-			return nil, errors.Wrap(err, "read convid")
-		}
-
-		kcpConn, err := kcp.NewConn4(convid, udpaddr, block, config.DataShard, config.ParityShard, true, conn)
-		if err != nil {
-			conn.Close()
-			return nil, errors.Wrap(err, "kcp.NewConn4()")
-		}
-		return kcpConn, nil
+		return newRawSession(conn, remoteAddr, block, config.DataShard, config.ParityShard)
 	}
 
 	// Otherwise fall back to the standard UDP dialing path.
@@ -133,4 +116,27 @@ func preferredIP(ips []net.IPAddr) net.IPAddr {
 		}
 	}
 	return ips[0]
+}
+
+// tcpraw.ReadFrom reports a TCP address. Keep that type through KCP's
+// source check, including the zone for IPv6 link-local peers.
+func newRawSession(conn net.PacketConn, remoteAddr string, block kcp.BlockCrypt, data, parity int) (*kcp.UDPSession, error) {
+	peer, err := net.ResolveTCPAddr("tcp", remoteAddr)
+	if err != nil {
+		conn.Close()
+		return nil, errors.WithStack(err)
+	}
+
+	var convid uint32
+	if err := binary.Read(rand.Reader, binary.LittleEndian, &convid); err != nil {
+		conn.Close()
+		return nil, errors.Wrap(err, "read convid")
+	}
+
+	kcpConn, err := kcp.NewConn4(convid, peer, block, data, parity, true, conn)
+	if err != nil {
+		conn.Close()
+		return nil, errors.Wrap(err, "kcp.NewConn4()")
+	}
+	return kcpConn, nil
 }

@@ -110,6 +110,7 @@ func (timeoutError) Temporary() bool { return true }
 type sendRequest struct {
 	buffer []byte
 	oob    bool
+	stamp  *sendStamp
 }
 
 // OOB callback function
@@ -234,9 +235,11 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 			// copy the data to a new buffer, and reserve header space
 			copy(bts[sess.headerSize:], buf)
 
-			sess.enqueuePostProcessing(sendRequest{bts, false})
+			sess.enqueuePostProcessing(sendRequest{buffer: bts, stamp: sess.kcp.packetStamp})
 		}
 	})
+
+	sess.kcp.queues = new(queueGauges)
 
 	// Set Default MTU
 	if !sess.SetMtu(IKCP_MTU_DEF) {
@@ -414,6 +417,10 @@ func (s *UDPSession) Close() error {
 			s.kcp.incr = s.kcp.mss
 		}
 		s.kcp.flush(IKCP_FLUSH_FULL)
+		if q := s.kcp.queues; q != nil {
+			q.update(DefaultSnmp, 0, 0, 0)
+			s.kcp.queues = nil
+		}
 		close(s.die)
 		close(s.chPostProcessing)
 		s.mu.Unlock()
@@ -606,7 +613,26 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 		limiter = rate.NewLimiter(rate.Limit(bytesPerSecond), maxBatchSize*mtuLimit)
 	}
 
+	s.mu.Lock()
+	s.kcp.paceRate = bytesPerSecond
+	s.kcp.paceCredit = nil
+	if bytesPerSecond > 0 {
+		s.kcp.paceCredit = limiter.Tokens
+		s.kcp.paceSize = uint32(mtuLimit)
+		if enc := s.fecEncoder; enc != nil && enc.dataShards > 0 {
+			s.kcp.paceSize += uint32(mtuLimit * enc.parityShards / enc.dataShards)
+		}
+	}
 	s.rateLimiter.Store(limiter)
+	s.mu.Unlock()
+}
+
+// SetReorderWait optionally delays fast/early retransmission after the first
+// out-of-order ACK. The normal retransmission deadline always takes priority.
+func (s *UDPSession) SetReorderWait(ms uint16) {
+	s.mu.Lock()
+	s.kcp.reorderWait = min(ms, 20)
+	s.mu.Unlock()
 }
 
 // SetLogger configures the kcp trace logger
@@ -633,6 +659,7 @@ func (s *UDPSession) Control(f func(conn net.PacketConn) error) error {
 func (s *UDPSession) postProcess() {
 	defer close(s.postDone)
 	txqueue := make([]ipv4.Message, 0, devBacklog)
+	var stamps []*sendStamp
 
 	for req := range s.chPostProcessing {
 		// Finish recycling any partial batch before discarding queued buffers.
@@ -696,6 +723,9 @@ func (s *UDPSession) postProcess() {
 		// original copy, move buf to txqueue directly
 		msg.Buffers = [][]byte{buf}
 		txqueue = append(txqueue, msg)
+		if req.stamp != nil {
+			stamps = append(stamps, req.stamp)
+		}
 
 		// dup copies for testing if set
 		for i := 0; i < s.dup; i++ {
@@ -715,7 +745,9 @@ func (s *UDPSession) postProcess() {
 
 		// transmit when chPostProcessing is empty or we've reached max batch size
 		if len(s.chPostProcessing) == 0 || len(txqueue) >= maxBatchSize {
-			s.transmitQueue(txqueue)
+			s.transmitStamped(txqueue, stamps)
+			clear(stamps)
+			stamps = stamps[:0]
 			// recycle
 			for k := range txqueue {
 				defaultBufferPool.Put(txqueue[k].Buffers[0])
@@ -730,6 +762,10 @@ func (s *UDPSession) postProcess() {
 // flush check. Each wire datagram is at most mtuLimit bytes, so sending at
 // most maxBatchSize whole datagrams fits the burst set by SetRateLimit.
 func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
+	s.transmitStamped(queue, nil)
+}
+
+func (s *UDPSession) transmitStamped(queue []ipv4.Message, stamps []*sendStamp) {
 	for len(queue) > 0 && !s.stopTx.Load() && s.socketWriteError.Load() == nil {
 		batch := queue[:min(len(queue), maxBatchSize)]
 		bytesToSend := 0
@@ -742,6 +778,16 @@ func (s *UDPSession) transmitQueue(queue []ipv4.Message) {
 			}
 		}
 		s.tx(batch)
+		if len(stamps) > 0 {
+			// postProcess flushes after each request crossing maxBatchSize,
+			// so any tail after this first batch is only duplicates or parity.
+			sent := uint64(currentMs()) + 1
+			for _, stamp := range stamps {
+				stamp.sent.Store(sent)
+			}
+			s.kcp.paceQueued.Add(-int32(len(stamps)))
+			stamps = nil
+		}
 		s.kcp.debugLog(IKCP_LOG_OUTPUT, "conv", s.kcp.conv, "datalen", bytesToSend)
 		queue = queue[len(batch):]
 	}
@@ -779,6 +825,10 @@ func (s *UDPSession) update() {
 	case <-s.die:
 	default:
 		s.mu.Lock()
+		if s.isClosed() {
+			s.mu.Unlock()
+			return
+		}
 		interval := s.kcp.flush(IKCP_FLUSH_FULL)
 		waitsnd := s.kcp.WaitSnd()
 		if waitsnd < int(s.kcp.snd_wnd) {
@@ -788,6 +838,33 @@ func (s *UDPSession) update() {
 		// self-synchronized timed scheduling
 		SystemTimedSched.Put(s.update, time.Now().Add(time.Duration(interval)*time.Millisecond))
 	}
+}
+
+// Stalled reports a socket failure or a send window with no cumulative
+// progress for at least four retransmission intervals. A quiet application
+// or a peer advertising a zero window is not evidence of a lost session.
+func (s *UDPSession) Stalled() bool {
+	if s.socketReadError.Load() != nil || s.socketWriteError.Load() != nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.kcp.stalled(currentMs())
+}
+
+func (k *KCP) stalled(now uint32) bool {
+	if k.rmt_wnd == 0 || now-k.pendingSince < max(uint32(3000), 4*k.rx_rto) {
+		return false
+	}
+	first, ok := k.snd_buf.Peek()
+	if !ok || first.xmit == 0 {
+		return false
+	}
+	// A locally throttled packet cannot establish that the path is dead.
+	if k.paceRate != 0 && first.xmit < 2 && first.acked == 0 {
+		return false
+	}
+	return first.queued == nil || first.queued.sent.Load() != 0
 }
 
 // GetConv gets conversation id of a session
@@ -891,7 +968,7 @@ func (s *UDPSession) SendOOB(data []byte) error {
 
 	// Enqueue the packet for post-processing.
 	// Performs OOB framing, encryption, and transmission, bypassing FEC and KCP.
-	return errors.WithStack(s.enqueuePostProcessing(sendRequest{buf, true}))
+	return errors.WithStack(s.enqueuePostProcessing(sendRequest{buffer: buf, oob: true}))
 }
 
 // Both callers hold s.mu, so delivery must never block. KCP can retransmit
@@ -906,6 +983,11 @@ func (s *UDPSession) enqueuePostProcessing(req sendRequest) error {
 	case s.chPostProcessing <- req:
 		return nil
 	default:
+		if req.stamp != nil {
+			// A dropped request has no sender to release the timer.
+			req.stamp.sent.Store(uint64(currentMs()) + 1)
+			s.kcp.paceQueued.Add(-1)
+		}
 		atomic.AddUint64(&DefaultSnmp.PostQueueDrops, 1)
 		defaultBufferPool.Put(req.buffer)
 		return nil

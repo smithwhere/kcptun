@@ -3,7 +3,7 @@
 %global         __os_install_post /usr/lib/rpm/brp-compress %{nil}
 
 Name:           kcptun
-Version:        20210922
+Version:        20261213
 Release:        1
 Summary:        A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
 
@@ -20,6 +20,8 @@ A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
 %package	server
 Summary:	kcptun-server
 Requires:       systemd
+Suggests:       /usr/sbin/iptables
+Suggests:       /usr/sbin/ip6tables
 
 %description	server
 A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
@@ -27,6 +29,8 @@ A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
 %package	client
 Summary:	kcptun-client
 Requires:       systemd
+Suggests:       /usr/sbin/iptables
+Suggests:       /usr/sbin/ip6tables
 
 %description	client
 A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC

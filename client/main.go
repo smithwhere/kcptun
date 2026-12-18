@@ -197,6 +197,14 @@ func main() {
 			Usage: "per-socket buffer in bytes",
 		},
 		smuxVersionFlag(),
+		cli.BoolFlag{
+			Name:  "v1window",
+			Usage: "negotiate per-stream flow control with compatible smux v1 peers",
+		},
+		cli.IntFlag{
+			Name:  "reorderwait",
+			Usage: "grace period for reordered ACKs in ms (0-20, 0 disables)",
+		},
 		cli.IntFlag{
 			Name:  "smuxbuf",
 			Value: 4194304,
@@ -255,7 +263,7 @@ func main() {
 			Usage: "start profiling server on 127.0.0.1:6060",
 		},
 	}
-	myApp.Action = func(c *cli.Context) error {
+	myApp.Action = func(c *cli.Context) (runErr error) {
 		config := Config{}
 		config.LocalAddr = c.String("localaddr")
 		config.RemoteAddr = c.String("remoteaddr")
@@ -283,6 +291,8 @@ func main() {
 		config.FrameSize = c.Int("framesize")
 		config.StreamBuf = c.Int("streambuf")
 		config.SmuxVer = c.Int("smuxver")
+		config.V1Window = c.Bool("v1window")
+		config.ReorderWait = c.Int("reorderwait")
 		config.KeepAlive = c.Int("keepalive")
 		config.Log = c.String("log")
 		config.SnmpLog = c.String("snmplog")
@@ -299,6 +309,17 @@ func main() {
 			checkError(err)
 		}
 
+		if config.Log != "" {
+			finish, err := std.OpenLog(config.Log)
+			if err != nil {
+				return err
+			}
+			defer finish(&runErr)
+		}
+		network, err := std.StreamNetwork(config.LocalAddr)
+		if err != nil {
+			return fmt.Errorf("localaddr: %w", err)
+		}
 		if config.Conn <= 0 || config.Conn > 65535 {
 			log.Fatal("conn must be between 1 and 65535")
 		}
@@ -311,30 +332,18 @@ func main() {
 		checkError(std.ValidateDSCP(config.DSCP))
 		checkError(std.ValidateCloseWait(config.CloseWait))
 		checkError(std.ValidateFECParams(config.DataShard, config.ParityShard))
-		_, err := std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
+		_, err = std.BuildSmuxConfig(config.SmuxVer, config.SmuxBuf, config.StreamBuf, config.FrameSize, config.KeepAlive)
 		checkError(err)
 		if config.QPP {
 			_, err := std.ValidateQPPParams(config.QPPCount, config.Key)
 			checkError(err)
 		}
 
-		if config.RateLimit < 0 {
-			log.Printf("ratelimit %d is negative, falling back to 0", config.RateLimit)
-			config.RateLimit = 0
-		}
 		checkError(std.ValidateRateLimit(config.RateLimit))
 		checkError(std.ValidateSnmpPeriod(config.SnmpLog, config.SnmpPeriod))
 
-		// Redirect logs when the user supplied a dedicated log file.
-		if config.Log != "" {
-			f, err := os.OpenFile(config.Log, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
-			checkError(err)
-			defer f.Close()
-			log.SetOutput(f)
-		}
-
 		// Apply mode presets using the shared configuration helper.
-		config.ApplyMode()
+		checkError(config.ResolveTransport())
 
 		// Derive the shared encryption key and prepare the block cipher.
 		log.Println("initiating key derivation")
@@ -346,11 +355,7 @@ func main() {
 
 		log.Println("version:", VERSION)
 		var listener net.Listener
-		var isUnix bool
-		if _, _, err := net.SplitHostPort(config.LocalAddr); err != nil {
-			isUnix = true
-		}
-		if isUnix {
+		if network == "unix" {
 			addr, err := net.ResolveUnixAddr("unix", config.LocalAddr)
 			checkError(err)
 			listener, err = net.ListenUnix("unix", addr)
@@ -380,6 +385,7 @@ func main() {
 		log.Println("smuxbuf:", config.SmuxBuf)
 		log.Println("framesize:", config.FrameSize)
 		log.Println("streambuf:", config.StreamBuf)
+		log.Println("v1window offer:", config.V1Window, "reorderwait ms:", config.ReorderWait)
 		log.Println("keepalive:", config.KeepAlive)
 		log.Println("conn:", config.Conn)
 		log.Println("autoexpire:", config.AutoExpire)
@@ -465,9 +471,12 @@ func main() {
 			rr = (rr + 1) % numconn
 			dispatchSlot(&slots[idx], pending, slotPending[idx], 10*time.Second, p1, func(ctx context.Context) {
 
-				// Refresh the selected session if it is missing, closed, or past its TTL.
-				if muxes[idx].session == nil || muxes[idx].session.IsClosed() ||
-					(config.AutoExpire > 0 && time.Now().After(muxes[idx].expiryDate)) {
+				// Assign only new connections to a replacement. Never replay a byte stream.
+				old := muxes[idx]
+				expired := config.AutoExpire > 0 && time.Now().After(old.expiryDate)
+				usable := old.session != nil && !old.session.IsClosed() && !expired
+				stalled := usable && old.session.Stalled()
+				if !usable || stalled {
 					session, err := createSessionBounded(ctx, onDemandDials, func(dialCtx context.Context) (*smux.Session, error) {
 						return createConnContext(dialCtx, &config, block)
 					})
@@ -489,6 +498,10 @@ func main() {
 						return
 					}
 					muxes[idx] = created
+					if stalled {
+						log.Println("replaced stalled KCP session", old.session.RemoteAddr())
+						go drainStalled(old.session)
+					}
 				}
 
 				// Serve the accepted client in its own goroutine to keep the accept loop responsive.
@@ -525,6 +538,7 @@ func createConnContext(ctx context.Context, config *Config, block kcp.BlockCrypt
 	}
 	kcpconn.SetACKNoDelay(config.AckNodelay)
 	kcpconn.SetRateLimit(uint32(config.RateLimit))
+	kcpconn.SetReorderWait(uint16(config.ReorderWait))
 
 	if err := kcpconn.SetDSCP(config.DSCP); err != nil {
 		log.Println("SetDSCP:", err)
@@ -549,6 +563,7 @@ func createConnContext(ctx context.Context, config *Config, block kcp.BlockCrypt
 		return nil, errors.Wrap(err, "BuildSmuxConfig()")
 	}
 
+	smuxConfig.OfferV1Window = config.V1Window
 	var session *smux.Session
 	if config.NoComp {
 		session, err = smux.Client(kcpconn, smuxConfig)
@@ -575,7 +590,7 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, session *smux.Ses
 	defer p1.Close()
 	p2, err := session.OpenStream()
 	if err != nil {
-		logln(err)
+		log.Println("open stream:", err)
 		return
 	}
 	defer p2.Close()
@@ -595,11 +610,11 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, session *smux.Ses
 	err1, err2 := std.Pipe(s1, s2, closeWait)
 
 	// Report non-EOF errors so operators can diagnose failing streams.
-	if err1 != nil && !errors.Is(err1, io.EOF) {
-		logln("pipe:", err1, "in:", p1.RemoteAddr(), "out:", streamID)
+	if err1 != nil && !errors.Is(err1, io.EOF) && !(quiet && errors.Is(err1, io.ErrClosedPipe)) {
+		log.Println("pipe:", err1, "in:", p1.RemoteAddr(), "out:", streamID)
 	}
-	if err2 != nil && !errors.Is(err2, io.EOF) {
-		logln("pipe:", err2, "in:", p1.RemoteAddr(), "out:", streamID)
+	if err2 != nil && !errors.Is(err2, io.EOF) && !(quiet && errors.Is(err2, io.ErrClosedPipe)) {
+		log.Println("pipe:", err2, "in:", p1.RemoteAddr(), "out:", streamID)
 	}
 }
 
@@ -609,6 +624,21 @@ func checkError(err error) {
 		log.Printf("%+v\n", err)
 		os.Exit(-1)
 	}
+}
+
+// Existing streams cannot be replayed safely. Stop assigning new work
+// and let the old streams finish or reach their normal keepalive timeout.
+func drainStalled(session *smux.Session) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for session.NumStreams() != 0 {
+		select {
+		case <-session.CloseChan():
+			return
+		case <-ticker.C:
+		}
+	}
+	session.Close()
 }
 
 // timedSession annotates a smux session with its expiration deadline.

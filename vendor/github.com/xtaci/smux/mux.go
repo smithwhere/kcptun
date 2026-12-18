@@ -35,6 +35,10 @@ type Config struct {
 	// SMUX Protocol version, support 1,2
 	Version int
 
+	// Offer per-stream credits to compatible v1 peers. Older v1 peers
+	// ignore a zero-length NOP and continue using normal v1 framing.
+	OfferV1Window bool
+
 	// Disabled keepalive
 	KeepAliveDisabled bool
 

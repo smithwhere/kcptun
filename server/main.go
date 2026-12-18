@@ -61,11 +61,6 @@ func smuxVersionFlag() cli.IntFlag {
 	}
 }
 
-const (
-	TGT_UNIX = iota
-	TGT_TCP
-)
-
 // VERSION is populated via build flags when packaging official binaries.
 var VERSION = "SELFBUILD"
 
@@ -186,6 +181,14 @@ func main() {
 			Usage: "per-socket buffer in bytes",
 		},
 		smuxVersionFlag(),
+		cli.BoolFlag{
+			Name:  "v1window",
+			Usage: "negotiate per-stream flow control with compatible smux v1 peers",
+		},
+		cli.IntFlag{
+			Name:  "reorderwait",
+			Usage: "grace period for reordered ACKs in ms (0-20, 0 disables)",
+		},
 		cli.IntFlag{
 			Name:  "smuxbuf",
 			Value: 4194304,
@@ -244,7 +247,7 @@ func main() {
 			Usage: "config from json file, which will override the command from shell",
 		},
 	}
-	myApp.Action = func(c *cli.Context) error {
+	myApp.Action = func(c *cli.Context) (runErr error) {
 		config := Config{}
 		config.Listen = c.String("listen")
 		config.Target = c.String("target")
@@ -269,6 +272,8 @@ func main() {
 		config.FrameSize = c.Int("framesize")
 		config.StreamBuf = c.Int("streambuf")
 		config.SmuxVer = c.Int("smuxver")
+		config.V1Window = c.Bool("v1window")
+		config.ReorderWait = c.Int("reorderwait")
 		config.KeepAlive = c.Int("keepalive")
 		config.Log = c.String("log")
 		config.SnmpLog = c.String("snmplog")
@@ -284,6 +289,17 @@ func main() {
 			// Currently only JSON configuration files are supported.
 			err := parseJSONConfig(&config, c.String("c"))
 			checkError(err)
+		}
+		if config.Log != "" {
+			finish, err := std.OpenLog(config.Log)
+			if err != nil {
+				return err
+			}
+			defer finish(&runErr)
+		}
+		_, streamErr := std.StreamNetwork(config.Target)
+		if streamErr != nil {
+			return fmt.Errorf("target: %w", streamErr)
 		}
 		checkError(std.ValidateCloseWait(config.CloseWait))
 		checkError(std.ValidateSockBuf(config.SockBuf))
@@ -301,23 +317,11 @@ func main() {
 			checkError(err)
 		}
 
-		if config.RateLimit < 0 {
-			log.Printf("ratelimit %d is negative, falling back to 0", config.RateLimit)
-			config.RateLimit = 0
-		}
 		checkError(std.ValidateRateLimit(config.RateLimit))
 		checkError(std.ValidateSnmpPeriod(config.SnmpLog, config.SnmpPeriod))
 
-		// Redirect logs when the user supplied a dedicated log file.
-		if config.Log != "" {
-			f, err := os.OpenFile(config.Log, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
-			checkError(err)
-			defer f.Close()
-			log.SetOutput(f)
-		}
-
 		// Apply mode presets using the shared configuration helper.
-		config.ApplyMode()
+		checkError(config.ResolveTransport())
 
 		// Derive the shared session key from the pre-shared secret.
 		log.Println("initiating key derivation")
@@ -345,6 +349,7 @@ func main() {
 		log.Println("smuxbuf:", config.SmuxBuf)
 		log.Println("framesize:", config.FrameSize)
 		log.Println("streambuf:", config.StreamBuf)
+		log.Println("v1window offer:", config.V1Window, "reorderwait ms:", config.ReorderWait)
 		log.Println("keepalive:", config.KeepAlive)
 		log.Println("snmplog:", config.SnmpLog)
 		log.Println("snmpperiod:", config.SnmpPeriod)
@@ -475,6 +480,7 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 		conn.SetWindowSize(config.SndWnd, config.RcvWnd)
 		conn.SetACKNoDelay(config.AckNodelay)
 		conn.SetRateLimit(uint32(config.RateLimit))
+		conn.SetReorderWait(uint16(config.ReorderWait))
 
 		if config.NoComp {
 			go handleMux(_Q_, conn, config)
@@ -488,9 +494,11 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 // each stream to the configured TCP or UNIX target.
 func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
 	// Determine whether the upstream target is TCP or a UNIX socket path.
-	targetType := TGT_TCP
-	if _, _, err := net.SplitHostPort(config.Target); err != nil {
-		targetType = TGT_UNIX
+	network, err := std.StreamNetwork(config.Target)
+	if err != nil {
+		log.Println("target:", err)
+		conn.Close()
+		return
 	}
 	log.Println("smux version:", config.SmuxVer, "on connection:", conn.LocalAddr(), "->", conn.RemoteAddr())
 
@@ -507,6 +515,7 @@ func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
 		return
 	}
 
+	smuxConfig.OfferV1Window = config.V1Window
 	// Create the smux server session.
 	mux, err := smux.Server(conn, smuxConfig)
 	if err != nil {
@@ -525,17 +534,7 @@ func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
 		}
 
 		go func(p1 *smux.Stream) {
-			var p2 net.Conn
-			var err error
-
-			// Use timeout to prevent indefinite hanging when target is unreachable
-			const dialTimeout = 10 * time.Second
-			switch targetType {
-			case TGT_TCP:
-				p2, err = net.DialTimeout("tcp", config.Target, dialTimeout)
-			case TGT_UNIX:
-				p2, err = net.DialTimeout("unix", config.Target, dialTimeout)
-			}
+			p2, err := net.DialTimeout(network, config.Target, 10*time.Second)
 
 			if err != nil {
 				log.Println(err)
@@ -574,11 +573,11 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, p1 *smux.Stream, 
 	err1, err2 := std.Pipe(s1, s2, closeWait)
 
 	// Report non-EOF errors so operators can diagnose failing streams.
-	if err1 != nil && !errors.Is(err1, io.EOF) {
-		logln("pipe:", err1, "in:", streamID, "out:", p2.RemoteAddr())
+	if err1 != nil && !errors.Is(err1, io.EOF) && !(quiet && errors.Is(err1, io.ErrClosedPipe)) {
+		log.Println("pipe:", err1, "in:", streamID, "out:", p2.RemoteAddr())
 	}
-	if err2 != nil && !errors.Is(err2, io.EOF) {
-		logln("pipe:", err2, "in:", streamID, "out:", p2.RemoteAddr())
+	if err2 != nil && !errors.Is(err2, io.EOF) && !(quiet && errors.Is(err2, io.ErrClosedPipe)) {
+		log.Println("pipe:", err2, "in:", streamID, "out:", p2.RemoteAddr())
 	}
 }
 

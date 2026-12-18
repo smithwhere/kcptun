@@ -94,6 +94,8 @@ type writeResult struct {
 type Session struct {
 	conn io.ReadWriteCloser
 
+	peerWindowSupport uint32 // v1 window offer received before peer data
+
 	config           *Config
 	goAway           int32  // flag id exhausted
 	nextStreamID     uint32 // next stream identifier
@@ -330,6 +332,13 @@ func (s *Session) IsClosed() bool {
 	return atomic.LoadInt32(&s.closed) != 0
 }
 
+// Stalled allows a dialer to place new streams on a fresh transport
+// without aborting existing streams or guessing from application silence.
+func (s *Session) Stalled() bool {
+	c, ok := s.conn.(interface{ Stalled() bool })
+	return ok && c.Stalled()
+}
+
 // NumStreams returns the number of currently open streams
 func (s *Session) NumStreams() int {
 	if s.IsClosed() {
@@ -393,10 +402,23 @@ func (s *Session) returnTokens(n int) {
 	}
 }
 
+// The offer is an ordinary payload-free NOP with a reserved stream ID.
+// Only exchange UPD frames on v1 after the peer has advertised support.
+const v1WindowOffer uint32 = 0x4b435731 // KCW1
+
+func (s *Session) offerWindow() bool {
+	return s.config.Version == 1 && s.config.OfferV1Window
+}
+
+func (s *Session) windowUpdates() bool {
+	return s.config.Version == 2 || (s.offerWindow() && atomic.LoadUint32(&s.peerWindowSupport) != 0)
+}
+
 // recvLoop keeps on reading from underlying connection if tokens are available
 func (s *Session) recvLoop() {
 	var hdr rawHeader
 	var updHdr updHeader
+	first := true
 
 	for {
 		// Wait until we have tokens or session is closed.
@@ -430,6 +452,12 @@ func (s *Session) recvLoop() {
 
 		// handle different command types
 		sid := hdr.StreamID()
+		if first {
+			first = false
+			if s.offerWindow() && hdr.Cmd() == cmdNOP && sid == v1WindowOffer && hdr.Length() == 0 {
+				atomic.StoreUint32(&s.peerWindowSupport, 1)
+			}
+		}
 		switch hdr.Cmd() {
 		case cmdNOP:
 		case cmdSYN: // stream opening
@@ -486,8 +514,8 @@ func (s *Session) recvLoop() {
 			}
 			s.streamLock.Unlock()
 
-		case cmdUPD: // a window update signal (v2 only)
-			if s.config.Version != 2 {
+		case cmdUPD: // v2 or consensual v1 flow control
+			if !s.windowUpdates() || int(hdr.Length()) != len(updHdr) {
 				s.notifyProtoError(ErrInvalidProtocol)
 				return
 			}
@@ -594,11 +622,21 @@ func (s *Session) sendLoop() {
 		WriteBuffers(v [][]byte) (n int, err error)
 	})
 
+	// Piggyback the offer on the first real write. No extra round trip,
+	// no traffic from an idle prewarmed session, no additional goroutine.
+	prefix := 0
+	if s.offerWindow() {
+		prefix = headerSize
+	}
 	if ok {
-		buf = make([]byte, headerSize)
+		buf = make([]byte, prefix+headerSize)
 		vec = make([][]byte, 2)
 	} else {
-		buf = make([]byte, (1<<16)+headerSize)
+		buf = make([]byte, prefix+(1<<16)+headerSize)
+	}
+	if prefix != 0 {
+		buf[0], buf[1] = 1, cmdNOP
+		binary.LittleEndian.PutUint32(buf[4:], v1WindowOffer)
 	}
 
 EVENT_LOOP:
@@ -618,22 +656,24 @@ EVENT_LOOP:
 					continue
 				}
 
-				buf[0] = request.frame.ver
-				buf[1] = request.frame.cmd
-				binary.LittleEndian.PutUint16(buf[2:], uint16(len(request.frame.data)))
-				binary.LittleEndian.PutUint32(buf[4:], request.frame.sid)
+				header := buf[prefix:]
+				header[0] = request.frame.ver
+				header[1] = request.frame.cmd
+				binary.LittleEndian.PutUint16(header[2:], uint16(len(request.frame.data)))
+				binary.LittleEndian.PutUint32(header[4:], request.frame.sid)
 
 				// support for scatter-gather I/O
 				if len(vec) > 0 {
-					vec[0] = buf[:headerSize]
+					vec[0] = buf[:prefix+headerSize]
 					vec[1] = request.frame.data
 					n, err = bw.WriteBuffers(vec)
 				} else {
-					copy(buf[headerSize:], request.frame.data)
-					n, err = s.conn.Write(buf[:headerSize+len(request.frame.data)])
+					copy(header[headerSize:], request.frame.data)
+					n, err = s.conn.Write(buf[:prefix+headerSize+len(request.frame.data)])
 				}
 
-				n -= headerSize
+				n -= prefix + headerSize
+				prefix = 0
 				if n < 0 {
 					n = 0
 				}

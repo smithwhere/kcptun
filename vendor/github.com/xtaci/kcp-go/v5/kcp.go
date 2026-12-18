@@ -174,7 +174,9 @@ type segment struct {
 	xmit     uint32
 	resendts uint32
 	fastack  uint32
-	acked    uint32 // mark if the seg has acked
+	acked    uint16     // mark if the seg has acked
+	gapSince uint16     // first out-of-order ACK, modulo 65536 ms
+	queued   *sendStamp // shared by coalesced segments on a paced session
 	data     []byte
 }
 
@@ -246,6 +248,16 @@ type KCP struct {
 
 	fastresend     int32
 	nocwnd, stream int32
+
+	// pendingSince tracks the oldest outstanding window without cumulative progress.
+	pendingSince uint32
+	reorderWait  uint16
+	paceRate     uint32
+	paceCredit   func() float64
+	paceSize     uint32
+	paceQueued   atomic.Int32
+	packetStamp  *sendStamp
+	queues       *queueGauges
 
 	logmask KCPLogType
 
@@ -522,7 +534,10 @@ func (kcp *KCP) parse_fastack(sn, ts uint32) int {
 		if _itimediff(sn, seg.sn) < 0 {
 			break
 		} else if sn != seg.sn && _itimediff(seg.ts, ts) <= 0 {
-			if seg.fastack != 0xFFFFFFFF {
+			if seg.acked == 0 && seg.fastack != 0xFFFFFFFF {
+				if seg.fastack == 0 && kcp.reorderWait != 0 {
+					seg.gapSince = uint16(currentMs())
+				}
 				seg.fastack++
 				if seg.fastack >= uint32(kcp.fastresend) {
 					shouldFastAck = 1
@@ -642,9 +657,13 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 
 		// only trust window updates from regular packets. i.e: latest update
 		if pktType == IKCP_PACKET_REGULAR {
+			if kcp.rmt_wnd == 0 && wnd != 0 {
+				kcp.pendingSince = currentMs()
+			}
 			kcp.rmt_wnd = uint32(wnd)
 		}
 		if kcp.parse_una(una) > 0 {
+			kcp.pendingSince = currentMs()
 			flushSegments |= 1
 		}
 		kcp.shrink_buf()
@@ -756,6 +775,45 @@ func (kcp *KCP) wnd_unused() uint16 {
 	return 0
 }
 
+// sendStamp records when the paced datagram left the local queue. Publish
+// time+1 so zero remains an unambiguous "not sent", even at clock rollover.
+// Only the post-processing goroutine publishes to a successfully queued stamp.
+type sendStamp struct{ sent atomic.Uint64 }
+
+func (seg *segment) startTimer() bool {
+	value := seg.queued.sent.Load()
+	if value == 0 {
+		return false
+	}
+	seg.resendts = uint32(value-1) + seg.rto
+	seg.queued = nil
+	return true
+}
+
+// Keep a small amount of work ready for the pacer, without filling the
+// entire send window with unsent data. ACKs share this queue. The peer may
+// be pacing in both directions, so allow for the return queue as well.
+// The configured send window remains the upper bound on packets in flight.
+func (k *KCP) paceBudget() (slots, timeout uint32) {
+	rate := uint64(k.paceRate)
+	mtu := uint64(max(k.mtu, k.paceSize))
+	lead := uint64(max(30, 2*k.interval))
+	depth := max(4, (rate*lead+1000*mtu-1)/(1000*mtu))
+	depth = min(depth, uint64(k.snd_wnd), devBacklog/2)
+	// Preserve immediately available burst credit for short writes. The
+	// wire limiter still accounts for every byte including FEC and headers.
+	available := depth
+	if k.paceCredit != nil && k.snd_queue.Len() != 0 && depth < uint64(k.snd_wnd) {
+		available = max(depth, uint64(max(0, k.paceCredit()))/mtu)
+	}
+	pending := uint64(k.paceQueued.Load())
+	if available > pending {
+		slots = uint32(available - pending)
+	}
+	allowance := (2*depth*mtu*1000 + rate - 1) / rate
+	return slots, max(k.rx_rto, uint32(min(IKCP_RTO_MAX, uint64(k.rx_srtt)+allowance)))
+}
+
 // flush pending data
 func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	var seg segment
@@ -772,6 +830,7 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		size := len(buffer) - len(ptr)
 		if size+space > int(kcp.mtu) {
 			kcp.output(buffer, size)
+			kcp.packetStamp = nil
 			ptr = buffer
 		}
 	}
@@ -781,14 +840,15 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 		size := len(buffer) - len(ptr)
 		if size > 0 {
 			kcp.output(buffer, size)
+			kcp.packetStamp = nil
 		}
 	}
 
 	defer func() {
 		flushBuffer()
-		atomic.StoreUint64(&DefaultSnmp.RingBufferSndQueue, uint64(kcp.snd_queue.Len()))
-		atomic.StoreUint64(&DefaultSnmp.RingBufferRcvQueue, uint64(kcp.rcv_queue.Len()))
-		atomic.StoreUint64(&DefaultSnmp.RingBufferSndBuffer, uint64(kcp.snd_buf.Len()))
+		if q := kcp.queues; q != nil {
+			q.update(DefaultSnmp, kcp.snd_queue.Len(), kcp.rcv_queue.Len(), kcp.snd_buf.Len())
+		}
 	}()
 
 	/*
@@ -859,6 +919,16 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 
 	// sliding window, controlled by snd_nxt && sna_una+cwnd
 	newSegsCount := 0
+	timeout := kcp.rx_rto
+	if kcp.paceRate != 0 {
+		// An ACK-only flush cannot actually send the admitted data.
+		if flushType == IKCP_FLUSH_ACKONLY {
+			return kcp.interval
+		}
+		slots, rto := kcp.paceBudget()
+		cwnd = min(cwnd, kcp.snd_nxt-kcp.snd_una+slots)
+		timeout = rto
+	}
 	for {
 		if _itimediff(kcp.snd_nxt, kcp.snd_una+cwnd) >= 0 {
 			break
@@ -887,6 +957,9 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	 * flush segments
 	 */
 	current := currentMs()
+	if newSegsCount > 0 && kcp.snd_buf.Len() == newSegsCount {
+		kcp.pendingSince = current
+	}
 	var change, lostSegs, fastRetransSegs, earlyRetransSegs uint64
 	nextUpdate = kcp.interval
 
@@ -896,21 +969,29 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 			if segment.acked == 1 {
 				continue
 			}
+			if segment.queued != nil && !segment.startTimer() {
+				continue
+			}
 			if segment.xmit == 0 { // initial transmit
 				needsend = true
-				segment.rto = kcp.rx_rto
+				segment.rto = timeout
 				segment.resendts = current + segment.rto
+			} else if kcp.reorderWait != 0 && segment.fastack != 0 && segment.fastack != 0xFFFFFFFF &&
+				uint16(current)-segment.gapSince < kcp.reorderWait && _itimediff(current, segment.resendts) < 0 {
+				// Do not push an existing timeout back or restart the grace
+				// period on later ACKs for the same hole.
+				nextUpdate = min(nextUpdate, uint32(kcp.reorderWait-(uint16(current)-segment.gapSince)))
 			} else if segment.fastack >= resent && segment.fastack != 0xFFFFFFFF { // fast retransmit
 				needsend = true
 				segment.fastack = 0xFFFFFFFF // must wait until RTO to reset
-				segment.rto = kcp.rx_rto
+				segment.rto = timeout
 				segment.resendts = current + segment.rto
 				change++
 				fastRetransSegs++
 			} else if segment.fastack > 0 && segment.fastack != 0xFFFFFFFF && newSegsCount == 0 { // early retransmit
 				needsend = true
 				segment.fastack = 0xFFFFFFFF
-				segment.rto = kcp.rx_rto
+				segment.rto = timeout
 				segment.resendts = current + segment.rto
 				change++
 				earlyRetransSegs++
@@ -935,6 +1016,13 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 
 				need := IKCP_OVERHEAD + len(segment.data)
 				makeSpace(need)
+				if kcp.paceRate != 0 {
+					if kcp.packetStamp == nil {
+						kcp.packetStamp = new(sendStamp)
+						kcp.paceQueued.Add(1)
+					}
+					segment.queued = kcp.packetStamp
+				}
 				ptr = segment.encode(ptr)
 				copy(ptr, segment.data)
 				ptr = ptr[len(segment.data):]

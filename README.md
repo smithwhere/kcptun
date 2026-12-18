@@ -201,6 +201,18 @@ Example:
 ```
 This command sets the total smux buffer to 8MB and limits each stream to 2MB.
 
+With smux v1, `--v1window` lets two upgraded peers agree to use per-stream
+flow control. Enable it on both ends and keep `--streambuf` below `--smuxbuf`
+to leave space for other streams. The offer travels with the first frame.
+If either peer does not offer it, the session continues using ordinary v1.
+The option is off by default. Test it with your usual traffic before enabling it.
+
+After a server restart, the client checks the selected session when a new
+local connection arrives. If the send window has made no cumulative ACK
+progress for at least 3 seconds and four retransmission timeouts, the client
+can open a replacement for new work. Idle sessions and a closed receive
+window do not trigger this check. Existing streams are never replayed.
+
 ### Slow Devices
 
 kcptun uses **Reed-Solomon Codes** for packet recovery, which requires substantial computational resources. Low-end ARM devices may experience performance issues with kcptun. For optimal performance, a multi-core x86 server CPU such as AMD Opteron is recommended. If you must use ARM routers, it's advisable to disable `FEC` and use `salsa20` for encryption.
@@ -365,6 +377,16 @@ Use `--ratelimit <value>` to set the maximum outgoing speed (in bytes per second
 The limiter charges the actual bytes of each outgoing datagram, including
 FEC parity and duplicate packets. Large groups are sent in order in batches
 of up to 64 datagrams (at most 96,000 bytes). A datagram always stays intact.
+
+For a nonzero rate, KCP bounds the local send backlog to leave room for ACKs
+and starts retransmission timers when queued data is sent. The unlimited
+path does not allocate these packet timestamps.
+
+The independent sender option `--reorderwait` accepts 0 through 20 ms.
+Zero keeps immediate fast and early retransmission. A small positive value
+can reduce duplicate transmissions on paths with reordering, at the cost
+of potentially slower recovery from actual packet loss. It never extends
+the existing timeout. Compare throughput and latency before enabling it.
 
 Closing a session cancels a pending rate-limit wait. The sender discards the
 waiting batch and later queued packets without bypassing the limit. Packets
@@ -533,6 +555,11 @@ Compression is enabled by default. You can disable it by setting ```-nocomp``` o
 
 ### SNMP
 
+`RingBufferSndQueue`, `RingBufferRcvQueue` and `RingBufferSndBuffer` report
+the sum across live sessions in this process, sampled at each session's
+most recent flush. Closing a session removes its contribution. Resetting
+counters preserves live queue sizes and the current connection count.
+
 ```go
 type Snmp struct {
     BytesSent        uint64 // bytes sent from upper level
@@ -594,6 +621,16 @@ A: You can use `-mode manual` along with `-nodelay`, `-interval`, `-resend`, and
 ```
 -mode manual -nodelay 1 -interval 20 -resend 2 -nc 1
 ```
+
+Manual mode accepts 0 or 1 for `nodelay` and `nc`, and 0 through 2147483647
+for `resend`. A negative interval is invalid. The log reports the effective
+interval after clamping it to 10 through 5000 ms. An unknown mode or cipher
+stops startup. Unknown JSON fields remain supported for forward compatibility
+and the parser logs a warning for the first one.
+
+Use a port with an IP address in `localaddr` and `target`, for example
+`127.0.0.1:8080` or `[::1]:8080`. Prefix an IP-like Unix socket name with
+`./` to make the path explicit.
 
 Manual mode allows you to customize low-level KCP behavior. **Make sure you fully understand each parameter before changing them**, as improper settings may degrade performance or stability. See the [KCP protocol configuration documentation](https://github.com/skywind3000/kcp/blob/master/README.en.md#protocol-configuration) for details.
 
