@@ -250,6 +250,24 @@ func (w *Writer) write(p []byte) (nRet int, errRet error) {
 		w.obuf[len(magicChunk)+6] = uint8(checksum >> 16)
 		w.obuf[len(magicChunk)+7] = uint8(checksum >> 24)
 
+		// A transport with scatter/gather support can send the raw chunk in
+		// one flush without copying it or buffering across Write calls.
+		if chunkType == chunkTypeUncompressedData {
+			if bw, ok := w.w.(interface{ WriteBuffers([][]byte) (int, error) }); ok {
+				header := w.obuf[obufStart:obufEnd]
+				n, err := bw.WriteBuffers([][]byte{header, uncompressed})
+				if err == nil && n != len(header)+len(uncompressed) {
+					err = io.ErrShortWrite
+				}
+				if err != nil {
+					w.err = err
+					return nRet, err
+				}
+				nRet += len(uncompressed)
+				continue
+			}
+		}
+
 		if _, err := w.w.Write(w.obuf[obufStart:obufEnd]); err != nil {
 			w.err = err
 			return nRet, err

@@ -23,6 +23,7 @@
 package smux
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -68,6 +69,7 @@ func (timeoutError) Temporary() bool { return true }
 func (timeoutError) Timeout() bool   { return true }
 
 var (
+	ErrOpenCanceled              = errors.New("stream open canceled")
 	ErrInvalidProtocol           = errors.New("invalid protocol")
 	ErrConsumed                  = errors.New("peer consumed more than sent")
 	ErrGoAway                    = errors.New("stream id overflows, should start a new connection")
@@ -170,6 +172,12 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 
 // OpenStream is used to create a new stream
 func (s *Session) OpenStream() (*Stream, error) {
+	return s.OpenStreamWithCheck(nil)
+}
+
+// OpenStreamWithCheck allows an already abandoned local socket to cancel
+// its pending SYN. The check never runs for opens faster than 100 ms.
+func (s *Session) OpenStreamWithCheck(abandoned func() bool) (*Stream, error) {
 	if s.IsClosed() {
 		return nil, io.ErrClosedPipe
 	}
@@ -210,7 +218,7 @@ func (s *Session) OpenStream() (*Stream, error) {
 		s.streams[sid] = stream
 	}
 	s.streamLock.Unlock()
-	if _, err := s.writeControlFrame(newFrame(byte(s.config.Version), cmdSYN, sid)); err != nil {
+	if err := s.writeSYN(sid, abandoned); err != nil {
 		stream.sessionClose()
 		s.streamClosed(sid)
 		return nil, err
@@ -332,11 +340,50 @@ func (s *Session) IsClosed() bool {
 	return atomic.LoadInt32(&s.closed) != 0
 }
 
+// PendingOutput lets a retired path drain its last data and FIN.
+func (s *Session) PendingOutput() bool {
+	t, ok := s.conn.(interface{ PendingOutput() bool })
+	return ok && t.PendingOutput()
+}
+
+// Cold forwards the optional transport reuse hint.
+func (s *Session) Cold() bool {
+	t, ok := s.conn.(interface{ Cold() bool })
+	return ok && t.Cold()
+}
+
+// PeerMissing checks whether the remote conversation still exists.
+func (s *Session) PeerMissing(ctx context.Context, budget time.Duration) bool {
+	t, ok := s.conn.(interface {
+		PeerMissing(context.Context, time.Duration) bool
+	})
+	return ok && t.PeerMissing(ctx, budget)
+}
+
 // Stalled allows a dialer to place new streams on a fresh transport
 // without aborting existing streams or guessing from application silence.
 func (s *Session) Stalled() bool {
 	c, ok := s.conn.(interface{ Stalled() bool })
 	return ok && c.Stalled()
+}
+
+// IdleForProbe permits a longer continuity check when the last local
+// writer is finished. A half-closed stream can still receive data and
+// must continue to count towards NumStreams for draining and shutdown.
+func (s *Session) IdleForProbe() bool {
+	s.streamLock.Lock()
+	defer s.streamLock.Unlock()
+	if len(s.streams) > 1 {
+		return false
+	}
+	for _, stream := range s.streams {
+		select {
+		case <-stream.chWriteClosed:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // NumStreams returns the number of currently open streams
@@ -541,6 +588,11 @@ func (s *Session) recvLoop() {
 	}
 }
 
+func (s *Session) transportTimedOut() bool {
+	c, ok := s.conn.(interface{ StalledFor(time.Duration) bool })
+	return ok && c.StalledFor(s.config.KeepAliveTimeout)
+}
+
 // keepalive sends NOP frames periodically to keep the connection alive
 func (s *Session) keepalive() {
 	tickerPing := time.NewTicker(s.config.KeepAliveInterval)
@@ -554,9 +606,10 @@ func (s *Session) keepalive() {
 			s.notifyBucket() // force a wakeup signal to the recvLoop
 		case <-tickerTimeout.C:
 			if !atomic.CompareAndSwapInt32(&s.sessionIsActive, 1, 0) {
-				// recvLoop may block while bucket is 0, in this case,
-				// session should not be closed.
-				if atomic.LoadInt32(&s.bucket) > 0 {
+				// A full bucket can hide a dead peer. A healthy slow reader
+				// still acknowledges KCP heartbeats. Preserve flow control
+				// unless the transport independently confirms a full timeout.
+				if atomic.LoadInt32(&s.bucket) > 0 || s.transportTimedOut() {
 					s.Close()
 					return
 				}
@@ -695,13 +748,58 @@ EVENT_LOOP:
 	}
 }
 
-// writeControlFrame writes the control frame to the underlying connection
-// and returns the number of bytes written if successful
-func (s *Session) writeControlFrame(f Frame) (n int, err error) {
-	timer := time.NewTimer(openCloseTimeout)
-	defer timer.Stop()
+// Reuse the existing open timer. Poll only when a SYN is blocked and
+// preserve the original absolute timeout for every live caller.
+type openCheck struct {
+	timer     *time.Timer
+	until     time.Time
+	abandoned func() bool
+}
 
-	return s.writeFrameInternal(f, timer.C, CLSCTRL)
+const openCheckInterval = 100 * time.Millisecond
+
+func (w *openCheck) expired() error {
+	if w == nil || !time.Now().Before(w.until) {
+		return ErrTimeout
+	}
+	if w.abandoned() {
+		return ErrOpenCanceled
+	}
+	d := time.Until(w.until)
+	if d > openCheckInterval {
+		d = openCheckInterval
+	}
+	w.timer.Reset(d)
+	return nil
+}
+
+func (s *Session) writeSYN(sid uint32, abandoned func() bool) error {
+	f := newFrame(byte(s.config.Version), cmdSYN, sid)
+	if abandoned == nil {
+		timer := time.NewTimer(openCloseTimeout)
+		defer timer.Stop()
+		_, err := s.writeFrameInternal(f, timer.C, CLSCTRL)
+		return err
+	}
+	w := openCheck{time.NewTimer(openCheckInterval), time.Now().Add(openCloseTimeout), abandoned}
+	defer w.timer.Stop()
+	_, err, _ := s.writeFrameChecked(f, w.timer.C, CLSCTRL, &w)
+	return err
+}
+
+// The single sender can already own the SYN when its caller disappears.
+// Put FIN after a successful late write, never ahead of the SYN. A blocked
+// writer can have at most one such in-flight SYN per session.
+func (s *Session) finishLateSYN(sid uint32, result <-chan writeResult) {
+	select {
+	case <-s.die:
+	case r := <-result:
+		if r.err == nil {
+			timer := time.NewTimer(openCloseTimeout)
+			defer timer.Stop()
+			_, _ = s.writeFrameInternal(newFrame(byte(s.config.Version), cmdFIN, sid), timer.C, CLSDATA)
+		}
+	}
 }
 
 // internal writeFrame version to support deadline used in keepalive
@@ -712,6 +810,10 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 
 // writeFrameStatus reports whether the sender took ownership of the request.
 func (s *Session) writeFrameStatus(f Frame, deadline <-chan time.Time, class CLASSID) (int, error, bool) {
+	return s.writeFrameChecked(f, deadline, class, nil)
+}
+
+func (s *Session) writeFrameChecked(f Frame, deadline <-chan time.Time, class CLASSID, check *openCheck) (int, error, bool) {
 	// get result channel from pool
 	resultCh := resultChanPool.Get().(chan writeResult)
 
@@ -727,6 +829,7 @@ func (s *Session) writeFrameStatus(f Frame, deadline <-chan time.Time, class CLA
 		result: resultCh,
 		state:  new(atomic.Uint32),
 	}
+submit:
 	select {
 	case s.shaper <- req:
 	case <-s.die:
@@ -736,10 +839,15 @@ func (s *Session) writeFrameStatus(f Frame, deadline <-chan time.Time, class CLA
 		resultChanPool.Put(resultCh)
 		return 0, s.socketWriteError.Load().(error), false
 	case <-deadline:
+		err := check.expired()
+		if err == nil {
+			goto submit
+		}
 		resultChanPool.Put(resultCh)
-		return 0, ErrTimeout, false
+		return 0, err, false
 	}
 
+wait:
 	select {
 	case result := <-resultCh:
 		resultChanPool.Put(resultCh)
@@ -753,8 +861,15 @@ func (s *Session) writeFrameStatus(f Frame, deadline <-chan time.Time, class CLA
 		started := !req.state.CompareAndSwap(0, 2)
 		return 0, s.socketWriteError.Load().(error), started
 	case <-deadline:
-		// Cannot recycle channel here - sendLoop may still write to it
+		err := check.expired()
+		if err == nil {
+			goto wait
+		}
+		// Do not recycle the channel while sendLoop can still use it.
 		started := !req.state.CompareAndSwap(0, 2)
-		return 0, ErrTimeout, started
+		if started && f.cmd == cmdSYN {
+			go s.finishLateSYN(f.sid, resultCh)
+		}
+		return 0, err, started
 	}
 }

@@ -57,6 +57,18 @@ func (r *RingBuffer[T]) Len() int {
 	return len(r.elements) - r.head + r.tail
 }
 
+// at returns a slot relative to the head, valid until the ring is modified.
+func (r *RingBuffer[T]) at(offset uint32) *T {
+	if offset >= uint32(r.Len()) {
+		return nil
+	}
+	i := r.head + int(offset)
+	if i >= len(r.elements) {
+		i -= len(r.elements)
+	}
+	return &r.elements[i]
+}
+
 // Push adds an element to the tail of the ring.
 // If the ring is full, it will grow automatically.
 func (r *RingBuffer[T]) Push(v T) {

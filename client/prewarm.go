@@ -45,7 +45,7 @@ func prewarmSessionsWithTimeout(ctx context.Context, locks []sync.Mutex, slots [
 			session := slots[i].session
 			healthy := session != nil && !session.IsClosed() && (autoExpire <= 0 || time.Now().Before(slots[i].expiryDate))
 			locks[i].Unlock()
-			if healthy {
+			if healthy && !session.Stalled() {
 				continue
 			}
 			running[i] = true
@@ -54,8 +54,14 @@ func prewarmSessionsWithTimeout(ctx context.Context, locks []sync.Mutex, slots [
 			go func(i int) {
 				dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 				defer cancel()
+				defer func() { completed <- i }()
+				// A single request inside the renewal cooldown may be the
+				// last request ever made. Recheck stalled sessions in the
+				// existing bounded worker pool, outside the slot lock.
+				if healthy && !detachMissing(dialCtx, &locks[i], &slots[i], session) {
+					return
+				}
 				prewarmSlotContext(dialCtx, &locks[i], &slots[i], autoExpire, scavenger, func() (*smux.Session, error) { return create(dialCtx) })
-				completed <- i
 			}(i)
 		}
 	}

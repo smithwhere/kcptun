@@ -73,4 +73,7 @@ func newBatchConn(conn net.PacketConn) batchConn {
 
 func (sess *UDPSession) initPlatform() {
 	sess.platform.batchConn = newBatchConn(sess.conn)
+	if sess.platform.batchConn != nil {
+		sess.kcp.localOut = sess.chPostProcessing
+	}
 }

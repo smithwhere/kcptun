@@ -23,6 +23,7 @@
 package std
 
 import (
+	"context"
 	"net"
 	"sync"
 	"time"
@@ -56,10 +57,36 @@ func (c *CompStream) Write(p []byte) (n int, err error) {
 	return n, nil
 }
 
+// PendingOutput lets a retired path drain its last data and FIN.
+func (c *CompStream) PendingOutput() bool {
+	t, ok := c.conn.(interface{ PendingOutput() bool })
+	return ok && t.PendingOutput()
+}
+
+// Cold forwards the optional transport reuse hint.
+func (c *CompStream) Cold() bool {
+	t, ok := c.conn.(interface{ Cold() bool })
+	return ok && t.Cold()
+}
+
+// PeerMissing checks whether the remote conversation still exists.
+func (c *CompStream) PeerMissing(ctx context.Context, budget time.Duration) bool {
+	t, ok := c.conn.(interface {
+		PeerMissing(context.Context, time.Duration) bool
+	})
+	return ok && t.PeerMissing(ctx, budget)
+}
+
 // Stalled preserves the underlying transport's progress signal.
 func (c *CompStream) Stalled() bool {
 	s, ok := c.conn.(interface{ Stalled() bool })
 	return ok && s.Stalled()
+}
+
+// StalledFor preserves the transport's timed progress signal under snappy.
+func (c *CompStream) StalledFor(d time.Duration) bool {
+	s, ok := c.conn.(interface{ StalledFor(time.Duration) bool })
+	return ok && s.StalledFor(d)
 }
 
 func (c *CompStream) Close() error {

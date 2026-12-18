@@ -87,6 +87,15 @@ func (w progressWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// A stream dies on full shutdown, never on a peer half-close. A copy can
+// be blocked inside the TCP writer and never see the next smux read error.
+func streamDone(c io.ReadWriteCloser) <-chan struct{} {
+	if x, ok := c.(interface{ GetDieCh() <-chan struct{} }); ok {
+		return x.GetDieCh()
+	}
+	return nil
+}
+
 func Pipe(alice, bob io.ReadWriteCloser, closeWait int) (errA, errB error) {
 	var wg sync.WaitGroup
 	var failureOnce sync.Once
@@ -100,30 +109,37 @@ func Pipe(alice, bob io.ReadWriteCloser, closeWait int) (errA, errB error) {
 	// After a failure, interrupt only after the reverse copy makes no write
 	// progress for one second. A healthy slow drain may continue indefinitely.
 	go func() {
+		var drain int
 		select {
 		case direction := <-failed:
-			timer := time.NewTimer(time.Second)
-			defer timer.Stop()
-			for {
-				select {
-				case <-finished:
-					return
-				case <-progress[1-direction]:
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(time.Second)
-				case <-timer.C:
-					closeA()
-					closeB()
-					return
-				}
-			}
+			drain = 1 - direction
+		case <-streamDone(alice):
+			drain = 0
+		case <-streamDone(bob):
+			drain = 1
 		case <-finished:
 			return
+		}
+		failureOnce.Do(func() { close(abort) })
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-finished:
+				return
+			case <-progress[drain]:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(time.Second)
+			case <-timer.C:
+				closeA()
+				closeB()
+				return
+			}
 		}
 	}()
 	wg.Add(2)

@@ -440,6 +440,7 @@ func main() {
 		numconn := uint16(config.Conn)
 		muxes := make([]timedSession, numconn)
 		slots := make([]sync.Mutex, numconn)
+		guards := make([]renewalGuard, numconn)
 		pending := make(chan struct{}, 1024)
 		onDemandDials := make(chan struct{}, 8)
 		slotPending := make([]chan struct{}, numconn)
@@ -463,7 +464,7 @@ func main() {
 		// Main accept loop: assign each inbound client to a rotating smux session and
 		// refresh sessions on demand so parallel TCP streams keep flowing smoothly.
 		for {
-			p1, err := listener.Accept()
+			p1, err := acceptWithRetry(listener, time.Sleep)
 			if err != nil {
 				log.Fatalf("%+v", err)
 			}
@@ -476,31 +477,50 @@ func main() {
 				expired := config.AutoExpire > 0 && time.Now().After(old.expiryDate)
 				usable := old.session != nil && !old.session.IsClosed() && !expired
 				stalled := usable && old.session.Stalled()
-				if !usable || stalled {
-					session, err := createSessionBounded(ctx, onDemandDials, func(dialCtx context.Context) (*smux.Session, error) {
+				// Do not automatically split rate-limited or raw TCP paths.
+				renewal := reuseSession
+				if usable && !stalled && !config.TCP && config.RateLimit == 0 {
+					renewal = guards[idx].decide(ctx, old.session, time.Now())
+				}
+				if !usable || stalled || renewal != reuseSession {
+					dialCtx := ctx
+					if renewal == refreshIdle {
+						var cancel context.CancelFunc
+						dialCtx, cancel = context.WithTimeout(ctx, 40*time.Millisecond)
+						defer cancel()
+					}
+					session, err := createSessionBounded(dialCtx, onDemandDials, func(dialCtx context.Context) (*smux.Session, error) {
 						return createConnContext(dialCtx, &config, block)
 					})
 					if err != nil {
-						log.Println("connect:", err)
-						return
-					}
-					created := timedSession{session: session, expiryDate: time.Now().Add(time.Duration(config.AutoExpire) * time.Second)}
-					if config.AutoExpire > 0 {
-						select {
-						case chScavenger <- created:
-						case <-ctx.Done():
+						if renewal != refreshIdle {
+							log.Println("connect:", err)
+							return
+						}
+						// Preserve the working socket through local DNS or FD
+						// pressure instead of retrying a dial on every request.
+						guards[idx].next = time.Now().Add(30 * time.Second)
+					} else {
+						created := timedSession{session: session, expiryDate: time.Now().Add(time.Duration(config.AutoExpire) * time.Second)}
+						if config.AutoExpire > 0 {
+							select {
+							case chScavenger <- created:
+							case <-ctx.Done():
+								go session.Close()
+								return
+							}
+						}
+						if ctx.Err() != nil {
 							go session.Close()
 							return
 						}
-					}
-					if ctx.Err() != nil {
-						go session.Close()
-						return
-					}
-					muxes[idx] = created
-					if stalled {
-						log.Println("replaced stalled KCP session", old.session.RemoteAddr())
-						go drainStalled(old.session)
+						muxes[idx] = created
+						if stalled {
+							log.Println("replaced stalled KCP session", old.session.RemoteAddr())
+							go drainRetired(old.session, false)
+						} else if renewal != reuseSession {
+							guards[idx].retire(old.session, time.Duration(config.KeepAlive)*time.Second, renewal)
+						}
 					}
 				}
 
@@ -588,7 +608,10 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, session *smux.Ses
 
 	// Transport layer: accept the inbound socket and clean it up on exit.
 	defer p1.Close()
-	p2, err := session.OpenStream()
+	p2, err := session.OpenStreamWithCheck(func() bool { return callerReset(p1) })
+	if errors.Is(err, smux.ErrOpenCanceled) {
+		return
+	}
 	if err != nil {
 		log.Println("open stream:", err)
 		return
@@ -624,21 +647,6 @@ func checkError(err error) {
 		log.Printf("%+v\n", err)
 		os.Exit(-1)
 	}
-}
-
-// Existing streams cannot be replayed safely. Stop assigning new work
-// and let the old streams finish or reach their normal keepalive timeout.
-func drainStalled(session *smux.Session) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for session.NumStreams() != 0 {
-		select {
-		case <-session.CloseChan():
-			return
-		case <-ticker.C:
-		}
-	}
-	session.Close()
 }
 
 // timedSession annotates a smux session with its expiration deadline.
