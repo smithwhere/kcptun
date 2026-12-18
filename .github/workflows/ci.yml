@@ -11,6 +11,9 @@ permissions:
 
 jobs:
   verify:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,7 +55,7 @@ jobs:
         run: |
           go vet -mod=vendor ./... ./vendor/...
           go build -mod=vendor ./vendor/...
-          for script in build-release*.sh dist/freebsd/*.rc.conf; do bash -n "$script"; done
+          for script in build-version.sh build-release*.sh dist/freebsd/*.rc.conf; do bash -n "$script"; done
           python3 vendor/github.com/google/gopacket/layers/test_creator.py --help >/dev/null
       - name: Verify memory mapping and SM4 compatibility
         run: go test -v -race -mod=vendor ./vendor/golang.org/x/sys/unix ./vendor/github.com/tjfoc/gmsm/sm4
@@ -79,24 +82,37 @@ jobs:
           path: ${{ runner.temp }}/transport/
           retention-days: 1
           if-no-files-found: error
+      - name: Verify archive retrieval without publishing
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          work="$(mktemp -d)"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$work"
+          cd "$work/transport-linux-amd64"
+          sha256sum -c SHA256SUMS
       - name: Invalid configuration integration tests
         run: python3 tests/test_invalid_config.py --client /tmp/kcptun-audit-client --server /tmp/kcptun-audit-server
       - name: TCP EOF and QPP integration tests
         run: python3 tests/test_close_notification.py --client /tmp/kcptun-audit-client --server /tmp/kcptun-audit-server
       - name: Verify native builds and service definitions
         run: |
+          version="$(sh ./build-version.sh)"
+          test "$(KCPTUN_VERSION=v20261213 sh ./build-version.sh)" = 20261213
+          if KCPTUN_VERSION='invalid version' sh ./build-version.sh 2>/dev/null; then exit 1; fi
           ./build-release-cgo.sh
           for role in client server; do
-            "build/cgo/linux-amd64/$role" --version
+            test "$("build/cgo/linux-amd64/$role" --version)" = "kcptun version $version"
             # Validate the exact units with only the executable path redirected.
             sed 's|/usr/bin/kcptun-|/tmp/kcptun-audit-|g' "dist/linux/kcptun-$role.service" > "$RUNNER_TEMP/kcptun-$role.service"
           done
           systemd-analyze verify --man=no "$RUNNER_TEMP"/kcptun-*.service
       - name: Test the local container without publishing
         run: |
-          docker build -t kcptun-test .
+          version="$(sh ./build-version.sh)"
+          docker build --build-arg KCPTUN_VERSION="$version" -t kcptun-test .
           for role in client server; do
-            docker run --rm --network=none kcptun-test "/bin/$role" --version
+            test "$(docker run --rm --network=none kcptun-test "/bin/$role" --version)" = "kcptun version $version"
           done
 
   windows:

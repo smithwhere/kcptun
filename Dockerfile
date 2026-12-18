@@ -3,8 +3,10 @@ ENV GO111MODULE=on
 RUN apk add git
 WORKDIR /workspace
 COPY . .
-RUN CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-X main.VERSION=$(date -u +%Y%m%d) -s -w" -o /client ./client && \
-	CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-X main.VERSION=$(date -u +%Y%m%d) -s -w" -o /server ./server
+ARG KCPTUN_VERSION
+RUN version="$(sh ./build-version.sh)" && \
+	CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-X main.VERSION=$version -s -w" -o /client ./client && \
+	CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-X main.VERSION=$version -s -w" -o /server ./server
 
 FROM alpine:3.24
 LABEL org.opencontainers.image.source="https://github.com/smithwhere/kcptun" \

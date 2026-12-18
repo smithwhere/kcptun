@@ -11,7 +11,7 @@ if [[ "$goos" == windows ]]; then
 fi
 out="build/cgo/$goos-$goarch"
 mkdir -p "$out"
-ldflags="-X main.VERSION=$(date -u +%Y%m%d) -s -w"
+ldflags="-X main.VERSION=$(sh ./build-version.sh) -s -w"
 for role in client server; do
     go build -mod=vendor -trimpath -ldflags "$ldflags" -o "$out/$role$suffix" "./$role"
 done

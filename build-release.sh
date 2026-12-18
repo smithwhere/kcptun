@@ -35,8 +35,8 @@ SERVER_SRC="github.com/smithwhere/kcptun/server"
 BUILD_DIR="$(pwd)/build"
 archives=()
 
-# Version based on UTC date and linker flags
-VERSION=$(date -u +%Y%m%d)
+# Use the source version even when rebuilding a tag on another day.
+VERSION=$(sh ./build-version.sh)
 LDFLAGS="-X main.VERSION=${VERSION} -s -w"
 
 # --- Tool Check ---

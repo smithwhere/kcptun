@@ -38,10 +38,21 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
 
+      - name: Select image version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            KCPTUN_VERSION="$GITHUB_REF_NAME" sh ./build-version.sh > "$RUNNER_TEMP/version"
+          else
+            sh ./build-version.sh > "$RUNNER_TEMP/version"
+          fi
+          echo "KCPTUN_VERSION=$(cat "$RUNNER_TEMP/version")" >> "$GITHUB_ENV"
+
       - name: Build and push Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          build-args: KCPTUN_VERSION=${{ env.KCPTUN_VERSION }}
           push: ${{ github.event_name != 'pull_request' }}
           platforms: linux/amd64, linux/arm64/v8, linux/arm/v7, linux/arm/v6, linux/386
           tags: |
