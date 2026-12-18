@@ -201,10 +201,9 @@ func (s *stream) ID() uint32 {
 func (s *streamHandle) Read(b []byte) (n int, err error) {
 	defer runtime.KeepAlive(s)
 	for {
-		switch s.sess.config.Version {
-		case 2:
+		if s.sess.config.Version == 2 || s.sess.offerWindow() {
 			n, err = s.tryReadV2(b)
-		default:
+		} else {
 			n, err = s.tryReadV1(b)
 		}
 
@@ -256,6 +255,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 	}
 
 	var notifyConsumed uint32
+	var notify bool
 	var recycled *[]byte
 	s.bufferLock.Lock()
 	n, recycled = s.bufferRing.consumeFront(b)
@@ -273,6 +273,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 	// send window update if the increased bytes exceed half of the buffer size
 	// or this is the initial read.
 	if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == uint32(n) {
+		notify = true
 		notifyConsumed = s.numRead
 		s.incr = 0 // reset incr counter
 	}
@@ -286,7 +287,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 		s.sess.returnTokens(n)
 
 		// send window update if necessary
-		if notifyConsumed > 0 {
+		if notify {
 			if err := s.sendWindowUpdate(notifyConsumed); err != nil && !s.sess.IsClosed() {
 				return n, err
 			}
@@ -307,16 +308,13 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 // WriteTo writes data to w until there's no more data to write or when an error occurs.
 // The return value n is the number of bytes written. Any error encountered during the write is also returned.
 // WriteTo calls Write in a loop until there is no more data to write or when an error occurs.
-// If the underlying stream is a v2 stream, it will send window update to peer when necessary.
-// If the underlying stream is a v1 stream, it will not send window update to peer.
+// Credit-enabled streams track consumption from the first byte.
 func (s *streamHandle) WriteTo(w io.Writer) (n int64, err error) {
 	defer runtime.KeepAlive(s)
-	switch s.sess.config.Version {
-	case 2:
+	if s.sess.config.Version == 2 || s.sess.offerWindow() {
 		return s.writeToV2(w)
-	default:
-		return s.writeToV1(w)
 	}
+	return s.writeToV1(w)
 }
 
 // check comments in WriteTo
@@ -358,6 +356,7 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 	for {
 		var notifyConsumed uint32
+		var notify bool
 		var buf []byte
 		var head *[]byte
 
@@ -377,6 +376,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 		// send window update if the increased bytes exceed half of the buffer size
 		if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == bufLen {
+			notify = true
 			notifyConsumed = s.numRead
 			s.incr = 0
 		}
@@ -400,7 +400,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 			}
 
 			// send window update
-			if notifyConsumed > 0 {
+			if notify {
 				if err := s.sendWindowUpdate(notifyConsumed); err != nil && !s.sess.IsClosed() {
 					return n, err
 				}
@@ -413,6 +413,9 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 // sendWindowUpdate sends a window update command to the peer.
 func (s *stream) sendWindowUpdate(consumed uint32) error {
+	if !s.sess.windowUpdates() {
+		return nil
+	}
 	var timer *time.Timer
 	var deadline <-chan time.Time
 	if d, ok := s.readDeadline.Load().(time.Time); ok && !d.IsZero() {
@@ -516,12 +519,10 @@ func (s *stream) checkWriteClosed() error {
 // frames may interleave in random way.
 func (s *streamHandle) Write(b []byte) (n int, err error) {
 	defer runtime.KeepAlive(s)
-	switch s.sess.config.Version {
-	case 2:
+	if s.sess.windowUpdates() {
 		return s.writeV2(b)
-	default:
-		return s.writeV1(b)
 	}
+	return s.writeV1(b)
 }
 
 // writeV1 writes data to the stream for version 1 streams.
@@ -566,6 +567,10 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 		}
 
 		b = b[size:]
+		if len(b) > 0 && s.sess.windowUpdates() {
+			n, err := s.writeV2(b)
+			return sent + n, err
+		}
 	}
 
 	return sent, nil

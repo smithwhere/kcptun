@@ -56,6 +56,12 @@ func (c *CompStream) Write(p []byte) (n int, err error) {
 	return n, nil
 }
 
+// Stalled preserves the underlying transport's progress signal.
+func (c *CompStream) Stalled() bool {
+	s, ok := c.conn.(interface{ Stalled() bool })
+	return ok && s.Stalled()
+}
+
 func (c *CompStream) Close() error {
 	return c.conn.Close()
 }

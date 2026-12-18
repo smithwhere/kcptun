@@ -20,6 +20,12 @@ the units. RPM installs configuration files with mode `0600` and preserves
 local changes on upgrade. Edit the placeholders before starting any service.
 Both packages use `/usr/bin/kcptun-client` and `/usr/bin/kcptun-server`.
 
+The optional Linux `--tcp` transport uses raw sockets and packet filter
+rules. Install the package providing `iptables` for IPv4 or `ip6tables`
+for IPv6 and allow the service to open raw sockets and manage these rules.
+Check the service's permissions and network namespace before enabling this
+mode. Regular UDP operation does not require these tools.
+
 Use Go 1.26 or newer with the checked-in vendor directory when building from
 this checkout. Run `./build-release.sh` for portable archives or
 `./build-release-cgo.sh` for native binaries in `build/cgo/GOOS-GOARCH/`.

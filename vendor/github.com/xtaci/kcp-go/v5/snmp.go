@@ -182,14 +182,33 @@ func (s *Snmp) Copy() *Snmp {
 	return d
 }
 
-// Reset values to zero
+// queueGauges belongs to one session and is updated under its mutex.
+// Publish only deltas so idle sessions cannot erase another session's backlog.
+type queueGauges struct{ send, receive, buffer int }
+
+func (q *queueGauges) update(stats *Snmp, send, receive, buffer int) {
+	if send != q.send {
+		atomic.AddUint64(&stats.RingBufferSndQueue, uint64(send-q.send))
+		q.send = send
+	}
+	if receive != q.receive {
+		atomic.AddUint64(&stats.RingBufferRcvQueue, uint64(receive-q.receive))
+		q.receive = receive
+	}
+	if buffer != q.buffer {
+		atomic.AddUint64(&stats.RingBufferSndBuffer, uint64(buffer-q.buffer))
+		q.buffer = buffer
+	}
+}
+
+// Reset clears cumulative counters. Keep live gauges so later session
+// updates and closes can subtract their contributions without underflow.
 func (s *Snmp) Reset() {
 	atomic.StoreUint64(&s.BytesSent, 0)
 	atomic.StoreUint64(&s.BytesReceived, 0)
-	atomic.StoreUint64(&s.MaxConn, 0)
+	atomic.StoreUint64(&s.MaxConn, atomic.LoadUint64(&s.CurrEstab))
 	atomic.StoreUint64(&s.ActiveOpens, 0)
 	atomic.StoreUint64(&s.PassiveOpens, 0)
-	atomic.StoreUint64(&s.CurrEstab, 0)
 	atomic.StoreUint64(&s.InErrs, 0)
 	atomic.StoreUint64(&s.InCsumErrors, 0)
 	atomic.StoreUint64(&s.KCPInErrors, 0)
@@ -210,9 +229,6 @@ func (s *Snmp) Reset() {
 	atomic.StoreUint64(&s.FECRecovered, 0)
 	atomic.StoreUint64(&s.FECShardSet, 0)
 	atomic.StoreUint64(&s.FECShardMin, 0)
-	atomic.StoreUint64(&s.RingBufferSndQueue, 0)
-	atomic.StoreUint64(&s.RingBufferRcvQueue, 0)
-	atomic.StoreUint64(&s.RingBufferSndBuffer, 0)
 	atomic.StoreUint64(&s.OOBPackets, 0)
 	atomic.StoreUint64(&s.UDPRecvDrops, 0)
 	atomic.StoreUint64(&s.PostQueueDrops, 0)

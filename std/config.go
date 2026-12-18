@@ -24,10 +24,16 @@ package std
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"net/netip"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -52,6 +58,8 @@ type BaseConfig struct {
 	Resend       int    `json:"resend"`
 	NoCongestion int    `json:"nc"`
 	SockBuf      int    `json:"sockbuf"`
+	V1Window     bool   `json:"v1window"`
+	ReorderWait  int    `json:"reorderwait"`
 	SmuxVer      int    `json:"smuxver"`
 	SmuxBuf      int    `json:"smuxbuf"`
 	FrameSize    int    `json:"framesize"`
@@ -98,6 +106,75 @@ func (c *BaseConfig) ApplyMode() bool {
 	return false
 }
 
+// ResolveTransport validates the user's choices before starting either endpoint.
+// Keep ApplyMode available for callers that only want a preset lookup.
+func (c *BaseConfig) ResolveTransport() error {
+	if c.ReorderWait < 0 || c.ReorderWait > 20 {
+		return fmt.Errorf("reorderwait must be between 0 and 20 ms")
+	}
+	if c.V1Window && c.SmuxVer != 1 {
+		return fmt.Errorf("v1window requires smuxver 1")
+	}
+	if _, ok := cryptMethods[c.Crypt]; !ok && c.Crypt != "aes" {
+		return fmt.Errorf("unknown crypt %q", c.Crypt)
+	}
+	if c.ApplyMode() {
+		return nil
+	}
+	if c.Mode != "manual" {
+		return fmt.Errorf("unknown mode %q", c.Mode)
+	}
+	if c.NoDelay < 0 || c.NoDelay > 1 || c.NoCongestion < 0 || c.NoCongestion > 1 {
+		return fmt.Errorf("manual nodelay and nc must be 0 or 1")
+	}
+	if c.Resend < 0 || c.Resend > 1<<31-1 {
+		return fmt.Errorf("manual resend must be between 0 and 2147483647")
+	}
+	if c.Interval < 0 {
+		return fmt.Errorf("manual interval must be nonnegative")
+	}
+	if effective := max(10, min(5000, c.Interval)); effective != c.Interval {
+		log.Printf("manual interval adjusted from %d to %d ms", c.Interval, effective)
+		c.Interval = effective
+	}
+	return nil
+}
+
+// The decoder already checked JSON syntax. Reject isolated UTF-16 code
+// units before decoding, without rejecting a literal replacement character
+// or treating an escaped backslash as the start of a Unicode escape.
+func validateSurrogates(data []byte) error {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(data) || data[i] != 'u' {
+			continue
+		}
+		if i+5 > len(data) {
+			return fmt.Errorf("incomplete Unicode escape")
+		}
+		v, err := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+		if err != nil {
+			return fmt.Errorf("invalid Unicode escape")
+		}
+		i += 4
+		if v < 0xd800 || v > 0xdfff {
+			continue
+		}
+		if v >= 0xdc00 || i+7 > len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+			return fmt.Errorf("unpaired Unicode surrogate at byte %d", i-4)
+		}
+		lo, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
+		if err != nil || lo < 0xdc00 || lo > 0xdfff {
+			return fmt.Errorf("unpaired Unicode surrogate at byte %d", i-4)
+		}
+		i += 6
+	}
+	return nil
+}
+
 // Check the decoder's raw value before encoding/json can silently replace
 // invalid bytes in a key or accept null while leaving all defaults in place.
 type configObject struct{ dst any }
@@ -109,7 +186,19 @@ func (c configObject) UnmarshalJSON(data []byte) error {
 	if !utf8.Valid(data) {
 		return fmt.Errorf("invalid JSON config: invalid UTF-8")
 	}
-	return json.Unmarshal(data, c.dst)
+	if err := validateSurrogates(data); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(c.dst)
+	if err != nil && strings.HasPrefix(err.Error(), "json: unknown field ") {
+		// Forward-compatible configuration files may include options for a
+		// newer peer. Diagnose the mismatch and still check all field types.
+		log.Printf("warning: %v", err)
+		return json.Unmarshal(data, c.dst)
+	}
+	return err
 }
 
 // ParseJSONConfig loads one UTF-8 JSON object, optionally prefixed by a BOM.
@@ -149,4 +238,52 @@ func ValidateCloseWait(seconds int) error {
 		return fmt.Errorf("closewait must be between 0 and %d seconds", maxSeconds)
 	}
 	return nil
+}
+
+// StreamNetwork validates local TCP listeners and forwarding targets without
+// resolving hostnames. Explicit paths can contain colons or look like IPs.
+func StreamNetwork(addr string) (string, error) {
+	if strings.TrimSpace(addr) == "" {
+		return "", fmt.Errorf("empty address")
+	}
+	if strings.ContainsAny(addr, "/\\") || strings.HasPrefix(addr, "@") {
+		return "unix", nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		_, ipErr := netip.ParseAddr(addr)
+		if ipErr == nil || strings.ContainsAny(addr, "[]:") || strings.EqualFold(addr, "localhost") {
+			return "", fmt.Errorf("expected host:port or Unix socket path: %w", err)
+		}
+		// Preserve bare relative Unix socket names.
+		return "unix", nil
+	}
+	if port == "" || strings.ContainsAny(host, " \t\r\n") {
+		return "", fmt.Errorf("invalid TCP address %q", addr)
+	}
+	// Keep named services valid, but reject out-of-range numeric ports.
+	if port[0] >= '0' && port[0] <= '9' || port[0] == '-' || port[0] == '+' {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return "", fmt.Errorf("invalid TCP port %q", port)
+		}
+	}
+	return "tcp", nil
+}
+
+// OpenLog keeps errors returned by the CLI action in the requested file
+// before restoring the process logger for the outer error handler.
+func OpenLog(path string) (func(*error), error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0666)
+	if err != nil {
+		return nil, err
+	}
+	previous := log.Writer()
+	log.SetOutput(f)
+	return func(runErr *error) {
+		if *runErr != nil {
+			log.Printf("%+v", *runErr)
+		}
+		log.SetOutput(previous)
+		f.Close()
+	}, nil
 }

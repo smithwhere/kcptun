@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -57,6 +58,39 @@ class InvalidConfigTests(unittest.TestCase):
                 else:
                     self.assertIn(parameter.lower(), result.stdout.lower(), result.stdout)
                 self.assertNotIn('listening on:', result.stdout, result.stdout)
+
+    def test_invalid_transport_choices(self):
+        for binary in (args.client, args.server):
+            for key, value in (('mode', 'fast33'), ('crypt', 'aes-typo'),
+                               ('ratelimit', -1), ('reorderwait', -1), ('reorderwait', 21)):
+                with self.subTest(binary=binary, setting=key, value=value):
+                    self.assert_rejected(binary, {key: value}, key)
+            for key, value in (('interval', -1), ('nodelay', 2), ('nc', -1), ('resend', -1)):
+                with self.subTest(binary=binary, parameter=key):
+                    self.assert_rejected(binary, {'mode': 'manual', key: value}, key)
+
+    def test_bare_ip_cannot_become_unix_socket(self):
+        for binary, key in ((args.client, 'localaddr'), (args.server, 'target')):
+            for address in ('127.0.0.1', '::1', '[::1]', '127.0.0.1:'):
+                with self.subTest(binary=binary, address=address):
+                    self.assert_rejected(binary, {key: address}, key)
+
+    def test_bind_errors_reach_file(self):
+        for binary, key, kind in ((args.client, 'localaddr', socket.SOCK_STREAM),
+                                  (args.server, 'listen', socket.SOCK_DGRAM)):
+            with self.subTest(binary=binary), socket.socket(socket.AF_INET, kind) as busy:
+                busy.bind(('127.0.0.1', 0))
+                if kind == socket.SOCK_STREAM:
+                    busy.listen()
+                address = '127.0.0.1:%d' % busy.getsockname()[1]
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / 'bind.log'
+                    proc = subprocess.run([str(binary.resolve()), '--' + key, address,
+                                           '--log', str(path)], capture_output=True, timeout=4)
+                    self.assertNotEqual(proc.returncode, 0)
+                    text = path.read_text(encoding='utf-8').lower()
+                    self.assertIn(address, text)
+                    self.assertIn('bind', text)
 
     def test_malformed_tunnel_addresses_fail_before_listening(self):
         for binary, setting in ((args.client, 'remoteaddr'), (args.server, 'listen')):
