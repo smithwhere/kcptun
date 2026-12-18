@@ -126,3 +126,6 @@ func (r *QPPPort) CloseWrite() error {
 	}
 	return r.underlying.Close()
 }
+
+// GetDieCh preserves the underlying stream's full-close notification.
+func (r *QPPPort) GetDieCh() <-chan struct{} { return streamDone(r.underlying) }

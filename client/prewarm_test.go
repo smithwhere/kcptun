@@ -253,6 +253,7 @@ func TestPrewarmRecoversWhenServerStartsLate(t *testing.T) {
 
 func TestPrewarmReplacesExpiredSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	locks := make([]sync.Mutex, 1)
 	old, replacement := testSession(t), testSession(t)
 	slots := []timedSession{{session: old, expiryDate: time.Now().Add(-time.Second)}}
@@ -269,6 +270,22 @@ func TestPrewarmReplacesExpiredSession(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expired session not replaced")
+	}
+	// Registration on the scavenger precedes publication to the slot.
+	// Cancelling between those operations legitimately discards the dial.
+	// Observe publication under the slot lock before exercising shutdown.
+	deadline := time.Now().Add(time.Second)
+	for {
+		locks[0].Lock()
+		published := slots[0].session == replacement
+		locks[0].Unlock()
+		if published {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("tracked session was never published")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	cancel()
 	<-done

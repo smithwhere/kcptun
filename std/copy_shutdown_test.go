@@ -250,3 +250,42 @@ func TestPipeReportsHalfCloseFailure(t *testing.T) {
 		t.Fatal("ignored CloseWrite failure")
 	}
 }
+
+type blockedAfterDeath struct {
+	net.Conn
+	died chan struct{}
+}
+
+func (b *blockedAfterDeath) GetDieCh() <-chan struct{} { return b.died }
+
+type parkedWrite struct {
+	net.Conn
+	entered chan struct{}
+}
+
+func (c parkedWrite) Write(p []byte) (int, error) { close(c.entered); return c.Conn.Write(p) }
+
+func TestPipeFullCloseUnparksBlockedWrite(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	c, d := net.Pipe()
+	defer d.Close()
+	x := &blockedAfterDeath{a, make(chan struct{})}
+	y := parkedWrite{c, make(chan struct{})}
+	done := make(chan struct{})
+	go func() { Pipe(x, y, 0); close(done) }()
+	if _, err := b.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-y.entered:
+	case <-time.After(time.Second):
+		t.Fatal("missing blocked copy")
+	}
+	close(x.died)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dead stream kept target and copies open")
+	}
+}

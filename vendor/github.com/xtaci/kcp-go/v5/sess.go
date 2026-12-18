@@ -119,11 +119,12 @@ type OOBCallBackType func([]byte)
 type (
 	// UDPSession defines a KCP session implemented by UDP
 	UDPSession struct {
-		conn    net.PacketConn // the underlying packet connection
-		ownConn bool           // true if we created conn internally, false if provided by caller
-		kcp     *KCP           // KCP ARQ protocol
-		l       *Listener      // pointing to the Listener object if it's been accepted by a Listener
-		block   BlockCrypt     // block encryption object
+		conn            net.PacketConn // the underlying packet connection
+		ownConn         bool           // true if we created conn internally, false if provided by caller
+		kcp             *KCP           // KCP ARQ protocol
+		repairScheduled bool           // at most one follow-up, guarded by mu
+		l               *Listener      // pointing to the Listener object if it's been accepted by a Listener
+		block           BlockCrypt     // block encryption object
 
 		// kcp receiving is based on packets
 		// recvbuf turns packets into stream
@@ -206,7 +207,6 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 	sess.l = l
 	sess.block = block
 	sess.recvbuf = make([]byte, mtuLimit)
-	sess.initPlatform()
 
 	// calculate additional header size introduced by encryption
 	switch block := sess.block.(type) {
@@ -240,6 +240,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 	})
 
 	sess.kcp.queues = new(queueGauges)
+	sess.initPlatform()
 
 	// Set Default MTU
 	if !sess.SetMtu(IKCP_MTU_DEF) {
@@ -349,8 +350,7 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 			return 0, errors.WithStack(io.ErrClosedPipe)
 		}
 		// make sure write do not overflow the max sliding window on both side
-		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if s.kcp.writable() {
 			// transmit all data sequentially, make sure every packet size is within 'mss'
 			for _, b := range v {
 				n += len(b)
@@ -366,8 +366,7 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 				}
 			}
 
-			waitsnd = s.kcp.WaitSnd()
-			if waitsnd >= int(s.kcp.snd_wnd) || !s.writeDelay {
+			if !s.writeDelay || !s.kcp.writable() {
 				// put the packets on wire immediately if the inflight window is full
 				// or if we've specified write no delay(NO merging of outgoing bytes)
 				// we don't have to wait until the periodical update() procedure uncorks.
@@ -416,6 +415,9 @@ func (s *UDPSession) Close() error {
 			s.kcp.cwnd = 1
 			s.kcp.incr = s.kcp.mss
 		}
+		// This flush is the last opportunity to retry a due segment.
+		s.kcp.closing = true
+		s.kcp.burst = burstRecovery{}
 		s.kcp.flush(IKCP_FLUSH_FULL)
 		if q := s.kcp.queues; q != nil {
 			q.update(DefaultSnmp, 0, 0, 0)
@@ -491,6 +493,7 @@ func (s *UDPSession) SetWriteDelay(delay bool) {
 // SetWindowSize set maximum window size
 func (s *UDPSession) SetWindowSize(sndwnd, rcvwnd int) {
 	s.mu.Lock()
+	s.cancelBurst()
 	s.kcp.WndSize(sndwnd, rcvwnd)
 	s.mu.Unlock()
 }
@@ -513,6 +516,7 @@ func (s *UDPSession) SetMtu(mtu int) bool {
 // Deprecated: toggles the stream mode on/off
 func (s *UDPSession) SetStreamMode(enable bool) {
 	s.mu.Lock()
+	s.cancelBurst()
 	if enable {
 		s.kcp.stream = 1
 	} else {
@@ -541,6 +545,7 @@ func (s *UDPSession) SetDUP(dup int) {
 // https://github.com/skywind3000/kcp/blob/master/README.en.md#protocol-configuration
 func (s *UDPSession) SetNoDelay(nodelay, interval, resend, nc int) {
 	s.mu.Lock()
+	s.cancelBurst()
 	s.kcp.NoDelay(nodelay, interval, resend, nc)
 	s.mu.Unlock()
 }
@@ -614,6 +619,7 @@ func (s *UDPSession) SetRateLimit(bytesPerSecond uint32) {
 	}
 
 	s.mu.Lock()
+	s.cancelBurst()
 	s.kcp.paceRate = bytesPerSecond
 	s.kcp.paceCredit = nil
 	if bytesPerSecond > 0 {
@@ -830,8 +836,7 @@ func (s *UDPSession) update() {
 			return
 		}
 		interval := s.kcp.flush(IKCP_FLUSH_FULL)
-		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if s.kcp.writable() {
 			s.notifyWriteEvent()
 		}
 		s.mu.Unlock()
@@ -850,6 +855,15 @@ func (s *UDPSession) Stalled() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.kcp.stalled(currentMs())
+}
+
+// StalledFor requires a continuously unacknowledged send window. It is
+// sampled at most once per keepalive timeout on a full receive bucket.
+func (s *UDPSession) StalledFor(d time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := currentMs()
+	return time.Duration(now-s.kcp.pendingSince)*time.Millisecond >= d && s.kcp.stalled(now)
 }
 
 func (k *KCP) stalled(now uint32) bool {
@@ -1071,6 +1085,36 @@ func (s *UDPSession) packetInput(data []byte) {
 	s.kcpInput(data)
 }
 
+// Caller holds mu. Input-triggered flushes do not control the regular
+// update timer. Give them one coalesced follow-up in case no more ACKs
+// arrive. An intervening full flush can finish the work first.
+func (s *UDPSession) sessionInput(data []byte, typ PacketType) int {
+	k := s.kcp
+	k.batchRepairs = true
+	ret := k.Input(data, typ, s.ackNoDelay)
+	k.batchRepairs = false
+	if k.pendingRepairs && !s.repairScheduled {
+		s.repairScheduled = true
+		SystemTimedSched.Put(s.finishRepairs, time.Now().Add(time.Millisecond))
+	}
+	return ret
+}
+
+// Never repost here. Timer, write and close flushes all serve the
+// entire eligible range, including the tail of the last ACK train.
+func (s *UDPSession) finishRepairs() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.repairScheduled = false
+	if s.isClosed() || !s.kcp.pendingRepairs {
+		return
+	}
+	s.kcp.flush(IKCP_FLUSH_FULL)
+	if s.kcp.writable() {
+		s.notifyWriteEvent()
+	}
+}
+
 // kcpInput inputs a decrypted and crc32-checked packet into kcp with FEC handling
 func (s *UDPSession) kcpInput(data []byte) {
 	atomic.AddUint64(&DefaultSnmp.InPkts, 1)
@@ -1103,7 +1147,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		// only data packets are fed into kcp directly
 		// parity packets are only used for recovery
 		if f.flag() == typeData {
-			if ret := s.kcp.Input(data[fecHeaderSizePlus2:], IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
+			if ret := s.sessionInput(data[fecHeaderSizePlus2:], IKCP_PACKET_REGULAR); ret != 0 {
 				kcpInErrors++
 			}
 		}
@@ -1115,7 +1159,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 			if len(r) >= 2 { // must be larger than 2bytes
 				sz := binary.LittleEndian.Uint16(r)
 				if int(sz) <= len(r) && sz >= 2 {
-					if ret := s.kcp.Input(r[2:sz], IKCP_PACKET_FEC, s.ackNoDelay); ret != 0 {
+					if ret := s.sessionInput(r[2:sz], IKCP_PACKET_FEC); ret != 0 {
 						kcpInErrors++
 					}
 				}
@@ -1131,8 +1175,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 
 		// to notify the writers if the window size allows to send more packets
 		// and the remote window size is not full.
-		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if s.kcp.writable() {
 			s.notifyWriteEvent()
 		}
 
@@ -1152,7 +1195,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		if ret := s.kcp.Input(data, IKCP_PACKET_REGULAR, s.ackNoDelay); ret != 0 {
+		if ret := s.sessionInput(data, IKCP_PACKET_REGULAR); ret != 0 {
 			atomic.AddUint64(&DefaultSnmp.KCPInErrors, 1)
 		}
 
@@ -1160,8 +1203,7 @@ func (s *UDPSession) kcpInput(data []byte) {
 			s.notifyReadEvent()
 		}
 
-		waitsnd := s.kcp.WaitSnd()
-		if waitsnd < int(s.kcp.snd_wnd) {
+		if s.kcp.writable() {
 			s.notifyWriteEvent()
 		}
 		return
@@ -1177,6 +1219,7 @@ type (
 		conn         net.PacketConn // the underlying packet connection
 		ownConn      bool           // true if we created conn internally, false if provided by caller
 
+		replyLimit  *rate.Limiter          // bounds replies to probes with no matching session
 		sessions    map[string]*UDPSession // pending and accepted sessions
 		sessionLock sync.RWMutex           // also guards publication against Close
 		controlLock sync.Mutex             // never hold sessionLock across caller code
@@ -1277,27 +1320,19 @@ func (l *Listener) packetInput(data []byte, addr net.Addr) {
 		sn = binary.LittleEndian.Uint32(data[IKCP_SN_OFFSET:])
 	}
 
-	// on an existing connection
-	if exist {
-		// If we have a valid conversation id or we cannot get conversation id from the packet,
-		// just feed the data into the existing session.
-		if !hasConv || conv == s.kcp.conv {
-			s.kcpInput(data)
-			return
-		}
-		// conversation id mismatched, only accept reset packet with sn == 0
-		if sn != 0 || closed {
-			return
-		}
-		// Close will remove the session from listener's session map,
-		// So we can create a new session with the same addr below.
-		s.Close()
-	}
-
-	// The connection does not exist, try to create a new one.
-	// But if we don't have a valid conversation id, nothing we can do here except dropping the packet.
-	if !hasConv || closed {
+	// Keep the matched-session fast path unchanged.
+	if exist && (!hasConv || conv == s.kcp.conv) {
+		s.kcpInput(data)
 		return
+	}
+	if !hasConv || closed || l.orphaned(data, fecFlag, addr, conv) {
+		return
+	}
+	if exist {
+		if sn != 0 {
+			return
+		}
+		s.Close()
 	}
 
 	// Now we have a valid conversation id here without a session object, create a new session.
@@ -1535,6 +1570,7 @@ func serveConn(block BlockCrypt, dataShards, parityShards int, conn net.PacketCo
 	l.ownConn = ownConn
 	l.sessions = make(map[string]*UDPSession)
 	l.chAccepts = make(chan *UDPSession, acceptBacklog)
+	l.replyLimit = rate.NewLimiter(128, 32)
 	l.die = make(chan struct{})
 	l.dataShards = dataShards
 	l.parityShards = parityShards
