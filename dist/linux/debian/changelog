@@ -1,3 +1,10 @@
+kcptun (20261219-1) UNRELEASED; urgency=medium
+
+  * 更新至 v20261219，改进大窗口重传调度和 Linux 批量发送队列处理。
+  * 改进会话复用探测、连接预热以及客户端临时资源耗尽后的恢复。
+
+ -- kcptun contributors <noreply@users.noreply.github.com>  Sat, 19 Dec 2026 02:43:34 +0800
+
 kcptun (20261218-1) UNRELEASED; urgency=medium
 
   * 更新至 v20261218，修复会话恢复、限速重传、SM4 并发和原始 TCP 回包问题。
