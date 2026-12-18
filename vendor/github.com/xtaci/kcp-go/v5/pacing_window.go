@@ -38,7 +38,8 @@ func (k *KCP) sendWindow() uint32 {
 // Allow a short interval for reordering on non-local paths. A real timeout
 // always takes precedence, including when fast resends have been disabled.
 func (k *KCP) reorderGrace() uint32 {
-	if k.rx_srtt < 8 {
+	// On a non-FEC connection a gap has no parity repair opportunity.
+	if !k.fecEnabled || k.rx_srtt < 8 {
 		return 0
 	}
 	return min(uint32(k.rx_srtt)/3, 12)

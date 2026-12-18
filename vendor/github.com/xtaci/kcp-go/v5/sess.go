@@ -239,6 +239,7 @@ func newUDPSession(conv uint32, dataShards, parityShards int, l *Listener, conn 
 	})
 
 	sess.kcp.queues = new(queueGauges)
+	sess.kcp.fecEnabled = sess.fecDecoder != nil
 
 	// Set Default MTU
 	if !sess.SetMtu(IKCP_MTU_DEF) {
@@ -798,6 +799,20 @@ func (s *UDPSession) update() {
 		// self-synchronized timed scheduling
 		SystemTimedSched.Put(s.update, time.Now().Add(time.Duration(interval)*time.Millisecond))
 	}
+}
+
+// Stalled reports an outstanding send window that has not advanced for
+// several retransmit intervals. Idle sessions and flow-controlled peers
+// are not evidence of a lost path.
+func (s *UDPSession) Stalled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.kcp.stalled(currentMs())
+}
+
+func (k *KCP) stalled(now uint32) bool {
+	limit := max(uint32(3000), 4*max(k.rx_rto, k.pacing.timeout))
+	return k.rmt_wnd != 0 && k.snd_buf.Len() != 0 && now-k.pendingSince >= limit
 }
 
 // GetConv gets conversation id of a session

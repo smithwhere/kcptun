@@ -4,6 +4,7 @@ import "testing"
 
 func TestPacedAdmissionAndReordering(t *testing.T) {
 	k := NewKCP(1, func([]byte, int) {})
+	k.fecEnabled = true
 	k.NoDelay(1, 10, 2, 1)
 	k.WndSize(1024, 512)
 	k.SetMtu(1322)
@@ -39,4 +40,20 @@ func TestPacedAdmissionAndReordering(t *testing.T) {
 		t.Fatal("failed to retransmit a persistent gap")
 	}
 	k.parse_una(k.snd_nxt)
+}
+
+func TestStalledRequiresOutstandingData(t *testing.T) {
+	k := NewKCP(1, func([]byte, int) {})
+	if k.stalled(60000) {
+		t.Fatal("idle path was marked stalled")
+	}
+	k.snd_buf.Push(segment{})
+	k.pendingSince = ^uint32(0) - 50
+	if k.stalled(100) || !k.stalled(4000) {
+		t.Fatal("invalid stall detection across clock wrap")
+	}
+	k.rmt_wnd = 0
+	if k.stalled(4000) {
+		t.Fatal("peer backpressure counted as lost transport")
+	}
 }

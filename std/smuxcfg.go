@@ -37,6 +37,7 @@ func BuildSmuxConfig(version, maxReceiveBuffer, maxStreamBuffer, maxFrameSize, k
 	}
 	cfg := smux.DefaultConfig()
 	cfg.Version = version
+	cfg.OfferV1Window = version == 1
 	cfg.MaxReceiveBuffer = maxReceiveBuffer
 	cfg.MaxStreamBuffer = maxStreamBuffer
 	cfg.MaxFrameSize = maxFrameSize

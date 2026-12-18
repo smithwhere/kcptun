@@ -466,8 +466,10 @@ func main() {
 			dispatchSlot(&slots[idx], pending, slotPending[idx], 10*time.Second, p1, func(ctx context.Context) {
 
 				// Refresh the selected session if it is missing, closed, or past its TTL.
-				if muxes[idx].session == nil || muxes[idx].session.IsClosed() ||
-					(config.AutoExpire > 0 && time.Now().After(muxes[idx].expiryDate)) {
+				old := muxes[idx]
+				expired := config.AutoExpire > 0 && time.Now().After(old.expiryDate)
+				stalled := old.session != nil && !old.session.IsClosed() && !expired && old.session.Stalled()
+				if old.session == nil || old.session.IsClosed() || expired || stalled {
 					session, err := createSessionBounded(ctx, onDemandDials, func(dialCtx context.Context) (*smux.Session, error) {
 						return createConnContext(dialCtx, &config, block)
 					})
@@ -489,6 +491,10 @@ func main() {
 						return
 					}
 					muxes[idx] = created
+					if stalled {
+						log.Println("replaced stalled KCP session", old.session.RemoteAddr())
+						go drainStalled(old.session)
+					}
 				}
 
 				// Serve the accepted client in its own goroutine to keep the accept loop responsive.
@@ -609,6 +615,21 @@ func checkError(err error) {
 		log.Printf("%+v\n", err)
 		os.Exit(-1)
 	}
+}
+
+// Existing streams cannot be replayed safely. Stop assigning new work
+// and let the old streams finish or reach their normal keepalive timeout.
+func drainStalled(session *smux.Session) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for session.NumStreams() != 0 {
+		select {
+		case <-session.CloseChan():
+			return
+		case <-ticker.C:
+		}
+	}
+	session.Close()
 }
 
 // timedSession annotates a smux session with its expiration deadline.

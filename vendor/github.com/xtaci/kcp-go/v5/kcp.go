@@ -248,8 +248,12 @@ type KCP struct {
 	fastresend     int32
 	nocwnd, stream int32
 
-	pacing pacingWindow
-	queues *queueGauges
+	// Track age of outstanding cumulative acknowledgements. Clock and
+	// sequence number arithmetic both use KCP's wrapping uint32 values.
+	pendingSince uint32
+	fecEnabled   bool
+	pacing       pacingWindow
+	queues       *queueGauges
 
 	logmask KCPLogType
 
@@ -664,6 +668,7 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 			kcp.rmt_wnd = uint32(wnd)
 		}
 		if kcp.parse_una(una) > 0 {
+			kcp.pendingSince = currentMs()
 			flushSegments |= 1
 		}
 		kcp.shrink_buf()
@@ -907,6 +912,9 @@ func (kcp *KCP) flush(flushType FlushType) (nextUpdate uint32) {
 	 * flush segments
 	 */
 	current := currentMs()
+	if newSegsCount > 0 && kcp.snd_buf.Len() == newSegsCount {
+		kcp.pendingSince = current
+	}
 	var change, lostSegs, fastRetransSegs, earlyRetransSegs uint64
 	nextUpdate = kcp.interval
 	reorder := kcp.reorderGrace()
