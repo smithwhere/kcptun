@@ -199,7 +199,7 @@ func main() {
 		cli.IntFlag{
 			Name:  "streambuf",
 			Value: 2097152,
-			Usage: "per stream receive buffer in bytes, smux v2+",
+			Usage: "per stream receive buffer in bytes when flow control is active",
 		},
 		cli.IntFlag{
 			Name:  "keepalive",
@@ -244,7 +244,7 @@ func main() {
 			Usage: "config from json file, which will override the command from shell",
 		},
 	}
-	myApp.Action = func(c *cli.Context) error {
+	myApp.Action = func(c *cli.Context) (runErr error) {
 		config := Config{}
 		config.Listen = c.String("listen")
 		config.Target = c.String("target")
@@ -312,12 +312,19 @@ func main() {
 		if config.Log != "" {
 			f, err := os.OpenFile(config.Log, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
 			checkError(err)
-			defer f.Close()
+			previous := log.Writer()
 			log.SetOutput(f)
+			defer func() {
+				if runErr != nil {
+					log.Printf("%+v", runErr)
+				}
+				log.SetOutput(previous)
+				f.Close()
+			}()
 		}
 
 		// Apply mode presets using the shared configuration helper.
-		config.ApplyMode()
+		checkError(config.ResolveTransport())
 
 		// Derive the shared session key from the pre-shared secret.
 		log.Println("initiating key derivation")
@@ -575,10 +582,10 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, p1 *smux.Stream, 
 
 	// Report non-EOF errors so operators can diagnose failing streams.
 	if err1 != nil && !errors.Is(err1, io.EOF) {
-		logln("pipe:", err1, "in:", streamID, "out:", p2.RemoteAddr())
+		log.Println("pipe:", err1, "in:", streamID, "out:", p2.RemoteAddr())
 	}
 	if err2 != nil && !errors.Is(err2, io.EOF) {
-		logln("pipe:", err2, "in:", streamID, "out:", p2.RemoteAddr())
+		log.Println("pipe:", err2, "in:", streamID, "out:", p2.RemoteAddr())
 	}
 }
 

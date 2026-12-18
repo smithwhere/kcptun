@@ -4,8 +4,33 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"strconv"
+	"strings"
 	"syscall"
 )
+
+// ClientSocketDefault avoids a guaranteed clamp on hosts with a 4 MiB
+// ceiling. Request the larger ceiling so neither direction loses capacity.
+// Keep warnings for smaller limits, asymmetric caps and explicit requests.
+func ClientSocketDefault() int {
+	readMax := func(path string) int {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return DefaultClientSockBuf
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil || n <= 0 {
+			return DefaultClientSockBuf
+		}
+		return n
+	}
+	return defaultForLimits(readMax("/proc/sys/net/core/rmem_max"), readMax("/proc/sys/net/core/wmem_max"))
+}
+
+func defaultForLimits(receive, send int) int {
+	return min(DefaultClientSockBuf, max(4<<20, receive, send))
+}
 
 func reportSocketBuffers(target socketBufferTarget, requested int) {
 	var local net.Addr

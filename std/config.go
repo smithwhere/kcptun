@@ -24,10 +24,14 @@ package std
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -98,6 +102,69 @@ func (c *BaseConfig) ApplyMode() bool {
 	return false
 }
 
+// ResolveTransport validates the user's choices before starting either endpoint.
+// Keep ApplyMode available for callers that only want a preset lookup.
+func (c *BaseConfig) ResolveTransport() error {
+	if _, ok := cryptMethods[c.Crypt]; !ok && c.Crypt != "aes" {
+		return fmt.Errorf("unknown crypt %q", c.Crypt)
+	}
+	if c.ApplyMode() {
+		return nil
+	}
+	if c.Mode != "manual" {
+		return fmt.Errorf("unknown mode %q", c.Mode)
+	}
+	if c.NoDelay < 0 || c.NoDelay > 1 || c.NoCongestion < 0 || c.NoCongestion > 1 {
+		return fmt.Errorf("manual nodelay and nc must be 0 or 1")
+	}
+	if c.Resend < 0 || c.Resend > 1<<31-1 {
+		return fmt.Errorf("manual resend must be between 0 and 2147483647")
+	}
+	if c.Interval < 0 {
+		return fmt.Errorf("manual interval must be nonnegative")
+	}
+	if effective := max(10, min(5000, c.Interval)); effective != c.Interval {
+		log.Printf("manual interval adjusted from %d to %d ms", c.Interval, effective)
+		c.Interval = effective
+	}
+	return nil
+}
+
+// The decoder already checked JSON syntax. Reject isolated UTF-16 code
+// units before decoding, without rejecting a literal replacement character
+// or treating an escaped backslash as the start of a Unicode escape.
+func validateSurrogates(data []byte) error {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(data) || data[i] != 'u' {
+			continue
+		}
+		if i+5 > len(data) {
+			return fmt.Errorf("incomplete Unicode escape")
+		}
+		v, err := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+		if err != nil {
+			return fmt.Errorf("invalid Unicode escape")
+		}
+		i += 4
+		if v < 0xd800 || v > 0xdfff {
+			continue
+		}
+		if v >= 0xdc00 || i+7 > len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+			return fmt.Errorf("unpaired Unicode surrogate at byte %d", i-4)
+		}
+		lo, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
+		if err != nil || lo < 0xdc00 || lo > 0xdfff {
+			return fmt.Errorf("unpaired Unicode surrogate at byte %d", i-4)
+		}
+		i += 6
+	}
+	return nil
+}
+
 // Check the decoder's raw value before encoding/json can silently replace
 // invalid bytes in a key or accept null while leaving all defaults in place.
 type configObject struct{ dst any }
@@ -109,7 +176,19 @@ func (c configObject) UnmarshalJSON(data []byte) error {
 	if !utf8.Valid(data) {
 		return fmt.Errorf("invalid JSON config: invalid UTF-8")
 	}
-	return json.Unmarshal(data, c.dst)
+	if err := validateSurrogates(data); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(c.dst)
+	if err != nil && strings.HasPrefix(err.Error(), "json: unknown field ") {
+		// Forward-compatible configuration files may include options for a
+		// newer peer. Diagnose the mismatch and still check all field types.
+		log.Printf("warning: %v", err)
+		return json.Unmarshal(data, c.dst)
+	}
+	return err
 }
 
 // ParseJSONConfig loads one UTF-8 JSON object, optionally prefixed by a BOM.

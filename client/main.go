@@ -210,7 +210,7 @@ func main() {
 		cli.IntFlag{
 			Name:  "streambuf",
 			Value: 2097152,
-			Usage: "per stream receive buffer in bytes, smux v2+",
+			Usage: "per stream receive buffer in bytes when flow control is active",
 		},
 		cli.IntFlag{
 			Name:  "keepalive",
@@ -255,7 +255,7 @@ func main() {
 			Usage: "start profiling server on 127.0.0.1:6060",
 		},
 	}
-	myApp.Action = func(c *cli.Context) error {
+	myApp.Action = func(c *cli.Context) (runErr error) {
 		config := Config{}
 		config.LocalAddr = c.String("localaddr")
 		config.RemoteAddr = c.String("remoteaddr")
@@ -279,6 +279,10 @@ func main() {
 		config.Resend = c.Int("resend")
 		config.NoCongestion = c.Int("nc")
 		config.SockBuf = c.Int("sockbuf")
+		// JSON overrides these CLI defaults below, including an explicit sockbuf.
+		if !c.IsSet("sockbuf") {
+			config.SockBuf = std.ClientSocketDefault()
+		}
 		config.SmuxBuf = c.Int("smuxbuf")
 		config.FrameSize = c.Int("framesize")
 		config.StreamBuf = c.Int("streambuf")
@@ -329,12 +333,19 @@ func main() {
 		if config.Log != "" {
 			f, err := os.OpenFile(config.Log, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
 			checkError(err)
-			defer f.Close()
+			previous := log.Writer()
 			log.SetOutput(f)
+			defer func() {
+				if runErr != nil {
+					log.Printf("%+v", runErr)
+				}
+				log.SetOutput(previous)
+				f.Close()
+			}()
 		}
 
 		// Apply mode presets using the shared configuration helper.
-		config.ApplyMode()
+		checkError(config.ResolveTransport())
 
 		// Derive the shared encryption key and prepare the block cipher.
 		log.Println("initiating key derivation")
@@ -581,7 +592,7 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, session *smux.Ses
 	defer p1.Close()
 	p2, err := session.OpenStream()
 	if err != nil {
-		logln(err)
+		log.Println("open stream:", err)
 		return
 	}
 	defer p2.Close()
@@ -602,10 +613,10 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, session *smux.Ses
 
 	// Report non-EOF errors so operators can diagnose failing streams.
 	if err1 != nil && !errors.Is(err1, io.EOF) {
-		logln("pipe:", err1, "in:", p1.RemoteAddr(), "out:", streamID)
+		log.Println("pipe:", err1, "in:", p1.RemoteAddr(), "out:", streamID)
 	}
 	if err2 != nil && !errors.Is(err2, io.EOF) {
-		logln("pipe:", err2, "in:", p1.RemoteAddr(), "out:", streamID)
+		log.Println("pipe:", err2, "in:", p1.RemoteAddr(), "out:", streamID)
 	}
 }
 

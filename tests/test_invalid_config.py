@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -82,6 +83,21 @@ class InvalidConfigTests(unittest.TestCase):
                     self.assertNotIn('private', result.stdout)
                     self.assertNotIn('listening on:', result.stdout)
                     self.assertNotIn('panic:', result.stdout)
+
+    def test_unknown_transport_names(self):
+        for binary in (args.client, args.server):
+            self.assert_rejected(binary, {'mode': 'fast33'}, 'unknown mode')
+            self.assert_rejected(binary, {'crypt': 'aes-typo'}, 'unknown crypt')
+
+    def test_listener_failure_reaches_log(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as held, tempfile.TemporaryDirectory() as directory:
+            held.bind(('127.0.0.1', 0))
+            address = f'127.0.0.1:{held.getsockname()[1]}'
+            log = Path(directory) / 'server.log'
+            result = subprocess.run([str(args.server.resolve()), '--listen', address, '--log', str(log)],
+                                    capture_output=True, timeout=4)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('udp listener ' + address, log.read_text(encoding='utf-8'))
 
     def test_both_endpoints_reject_bad_fec(self):
         for binary in (args.client, args.server):

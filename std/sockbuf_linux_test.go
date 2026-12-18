@@ -80,3 +80,11 @@ func TestSocketBufferReadbackAdvisory(t *testing.T) {
 		t.Fatalf("expected advisory readback failure: %v %s", err, buf)
 	}
 }
+
+func TestClientSocketDefaultsPreserveCapacity(t *testing.T) {
+	for _, row := range [][3]int{{4, 4, 4}, {1, 1, 4}, {4, 8, 8}, {6, 4, 6}, {32, 32, 8}} {
+		if got := defaultForLimits(row[0]<<20, row[1]<<20); got != row[2]<<20 {
+			t.Fatalf("limits %v: got %d", row, got)
+		}
+	}
+}
