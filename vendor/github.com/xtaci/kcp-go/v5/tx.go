@@ -23,6 +23,7 @@
 package kcp
 
 import (
+	"io"
 	"sync/atomic"
 
 	"github.com/pkg/errors"
@@ -37,7 +38,12 @@ func (s *UDPSession) defaultTx(txqueue []ipv4.Message) {
 		if s.stopTx.Load() {
 			break
 		}
-		n, err := s.conn.WriteTo(txqueue[k].Buffers[0], txqueue[k].Addr)
+		payload := txqueue[k].Buffers[0]
+		n, err := s.conn.WriteTo(payload, txqueue[k].Addr)
+		if err == nil && n != len(payload) {
+			// A second write would be a new datagram, not a continuation.
+			err = io.ErrShortWrite
+		}
 		if err != nil {
 			if !s.stopTx.Load() {
 				s.notifyWriteError(errors.WithStack(err))

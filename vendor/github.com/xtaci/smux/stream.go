@@ -66,8 +66,10 @@ type stream struct {
 	finEventOnce sync.Once // Ensures chFinEvent is closed only once
 
 	// half-close support: local write closed (sent FIN)
-	chWriteClosed   chan struct{}
-	writeClosedOnce sync.Once // Ensures chWriteClosed is closed only once
+	chWriteClosed chan struct{}
+	finMu         sync.Mutex // protects closing chWriteClosed and the FIN result
+	finStarted    bool       // the sender took ownership of FIN
+	finErr        error
 
 	// read/write deadline
 	readDeadline  atomic.Value
@@ -698,26 +700,43 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 // This is similar to net.TCPConn.CloseWrite().
 func (s *streamHandle) CloseWrite() error {
 	defer runtime.KeepAlive(s)
-	var once bool
-	s.writeClosedOnce.Do(func() {
-		close(s.chWriteClosed)
-		once = true
-	})
+	return s.closeWrite(false)
+}
 
-	if !once {
-		return io.ErrClosedPipe
+// CloseWrite keeps the read half alive. A later Close may retry only
+// a canceled FIN that the sender never took ownership of.
+func (s *stream) closeWrite(fullClose bool) error {
+	timeout := openCloseTimeout
+	if !s.finMu.TryLock() {
+		// Only closers take this lock. A repeated CloseWrite must not
+		// wait for the first FIN to get through a blocked transport.
+		if !fullClose {
+			return io.ErrClosedPipe
+		}
+		// Waiting for CloseWrite and retrying a canceled FIN share
+		// the same close timeout.
+		start := time.Now()
+		s.finMu.Lock()
+		timeout -= time.Since(start)
+	}
+	defer s.finMu.Unlock()
+	select {
+	case <-s.chWriteClosed:
+		if !fullClose {
+			return io.ErrClosedPipe
+		}
+		if s.finStarted || timeout <= 0 {
+			return s.finErr
+		}
+	default:
+		close(s.chWriteClosed)
 	}
 
-	// Keep the read side and buffered data alive until the caller invokes Close,
-	// even if the peer has already sent FIN.
-	// send FIN to notify the peer that we are done writing
-	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
-
-	timer := time.NewTimer(openCloseTimeout)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-
-	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA)
-	return err
+	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
+	_, s.finErr, s.finStarted = s.sess.writeFrameStatus(f, timer.C, CLSDATA)
+	return s.finErr
 }
 
 // Close implements net.Conn
@@ -734,18 +753,7 @@ func (s *streamHandle) Close() error {
 		return io.ErrClosedPipe
 	}
 
-	// also close the write side if not already closed
-	s.writeClosedOnce.Do(func() {
-		close(s.chWriteClosed)
-	})
-
-	// send FIN in order
-	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
-
-	timer := time.NewTimer(openCloseTimeout)
-	defer timer.Stop()
-
-	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA) // NOTE(x): use data channel, EOF as data.
+	err := s.closeWrite(true)
 	s.sess.streamClosed(s.id)
 	return err
 }

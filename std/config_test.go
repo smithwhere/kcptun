@@ -163,6 +163,7 @@ func TestParseJSONConfigRejectsInvalidUTF8(t *testing.T) {
 }
 
 func TestParseJSONConfigPreservesUnicodeAndDefaults(t *testing.T) {
+	buf := captureTestLog(t)
 	path := t.TempDir() + "/config.json"
 	key := strings.Repeat("测试🔑", 1024) + "\ufffd"
 	input := " \n\t" + `{"unknown":{"future":true},"key":"` + key + `","mtu":1400}` + "\r\n"
@@ -175,6 +176,9 @@ func TestParseJSONConfigPreservesUnicodeAndDefaults(t *testing.T) {
 	}
 	if config.Key != key || config.Mode != "fast" || config.MTU != 1400 {
 		t.Fatal("valid Unicode or configuration overrides did not round-trip")
+	}
+	if got := strings.TrimSpace(buf.String()); got != `warning: json: unknown field "unknown"` {
+		t.Fatalf("unexpected configuration diagnostic: %q", got)
 	}
 }
 

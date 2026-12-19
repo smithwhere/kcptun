@@ -14,7 +14,7 @@ import (
 )
 
 // Tests capturing the process-wide logger must not run in parallel.
-func captureSocketBufferLog(t *testing.T) *bytes.Buffer {
+func captureTestLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
 	writer, flags := log.Writer(), log.Flags()
@@ -99,7 +99,7 @@ func TestSocketBufferResourceLimit(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		limit = syscall.Errno(10055)
 	}
-	buf := captureSocketBufferLog(t)
+	buf := captureTestLog(t)
 	for _, name := range []string{"SetReadBuffer", "SetWriteBuffer"} {
 		prefix := "warning: " + name + " requested=8388608, "
 		for _, tc := range []struct {
