@@ -10,6 +10,7 @@ require (
 	github.com/xtaci/smux v1.5.55
 	github.com/xtaci/tcpraw v1.2.32
 	golang.org/x/crypto v0.61.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
@@ -23,7 +24,6 @@ require (
 	github.com/russross/blackfriday/v2 v2.1.0 // indirect
 	github.com/tjfoc/gmsm v1.4.1 // indirect
 	golang.org/x/net v0.65.0 // indirect
-	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
 

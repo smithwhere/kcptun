@@ -560,8 +560,10 @@ func createConnContext(ctx context.Context, config *Config, block kcp.BlockCrypt
 	kcpconn.SetRateLimit(uint32(config.RateLimit))
 	kcpconn.SetReorderWait(uint16(config.ReorderWait))
 
-	if err := kcpconn.SetDSCP(config.DSCP); err != nil {
-		log.Println("SetDSCP:", err)
+	if config.DSCP != 0 {
+		if err := kcpconn.SetDSCP(config.DSCP); err != nil {
+			log.Println("SetDSCP:", err)
+		}
 	}
 	if err := std.ConfigureSocketBuffers(kcpconn, config.SockBuf); err != nil {
 		if !config.TCP {

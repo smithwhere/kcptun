@@ -511,9 +511,10 @@ func (kcp *KCP) shrink_buf() {
 	}
 }
 
-func (kcp *KCP) parse_ack(sn uint32) {
+// parse_ack reports whether this is new selective ACK information.
+func (kcp *KCP) parse_ack(sn uint32) bool {
 	if _itimediff(sn, kcp.snd_una) < 0 || _itimediff(sn, kcp.snd_nxt) >= 0 {
-		return
+		return false
 	}
 
 	// Selective ACKs leave their slots in place until cumulative UNA advances.
@@ -522,7 +523,9 @@ func (kcp *KCP) parse_ack(sn uint32) {
 	if seg != nil && seg.sn == sn && seg.acked == 0 {
 		seg.acked = 1
 		kcp.recycleSegment(seg)
+		return true
 	}
+	return false
 }
 
 func (kcp *KCP) parse_fastack(sn, ts uint32) int {
@@ -672,7 +675,8 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 
 		kcp.debugLog(IKCP_LOG_INPUT, "conv", conv, "cmd", cmd, "frg", frg, "wnd", wnd, "ts", ts, "sn", sn, "una", una, "len", length, "datalen", len(data))
 
-		if len(data) < int(length) {
+		// A wire length may not fit in a signed int on 32-bit targets.
+		if uint64(length) > uint64(len(data)) {
 			return -2
 		}
 
@@ -720,8 +724,10 @@ func (kcp *KCP) Input(data []byte, pktType PacketType, ackNoDelay bool) int {
 				kcp.peerBurst = frg == burstAckTag
 			}
 			kcp.debugLog(IKCP_LOG_IN_ACK, "conv", conv, "sn", sn, "una", una, "ts", ts, "rto", kcp.rx_rto)
-			kcp.parse_ack(sn)
-			flushSegments |= kcp.parse_fastack(sn, ts)
+			// A delayed original and its FEC recovery describe the same gap.
+			if kcp.parse_ack(sn) {
+				flushSegments |= kcp.parse_fastack(sn, ts)
+			}
 			updateRTT |= 1
 			latest = ts
 		} else if cmd == IKCP_CMD_PUSH {

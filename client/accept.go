@@ -27,5 +27,6 @@ func acceptWithRetry(l net.Listener, sleep func(time.Duration)) (net.Conn, error
 func retryAccept(err error) bool {
 	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
 		errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) ||
-		errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.ECONNABORTED)
+		errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.ECONNABORTED) ||
+		retryNativeAccept(err)
 }

@@ -25,7 +25,7 @@ func TestSocketBufferUDPReadback(t *testing.T) {
 	}
 	defer session.Close()
 
-	buf := captureSocketBufferLog(t)
+	buf := captureTestLog(t)
 	readback := regexp.MustCompile(`requested=8388608 SO_RCVBUF=([1-9][0-9]*) SO_SNDBUF=([1-9][0-9]*)`)
 	for _, socket := range []socketBufferTarget{lis, session} {
 		buf.Reset()
@@ -49,7 +49,7 @@ func TestSocketBufferUDPReadback(t *testing.T) {
 }
 
 func TestSocketBufferCaps(t *testing.T) {
-	buf := captureSocketBufferLog(t)
+	buf := captureTestLog(t)
 	for _, tt := range []struct {
 		requested, receive, send int
 		readCap, writeCap        bool
@@ -70,7 +70,7 @@ func TestSocketBufferCaps(t *testing.T) {
 }
 
 func TestSocketBufferReadbackAdvisory(t *testing.T) {
-	buf := captureSocketBufferLog(t)
+	buf := captureTestLog(t)
 	var target testBufferTarget
 	if err := ConfigureSocketBuffers(&target, 4096); err != nil || buf.Len() != 0 {
 		t.Fatalf("unexpected non-UDP readback: %v %s", err, buf)

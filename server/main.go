@@ -454,8 +454,10 @@ func main() {
 // one to handleMux while keeping wg accounting balanced.
 func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Config, wg *sync.WaitGroup) error {
 	defer wg.Done()
-	if err := lis.SetDSCP(config.DSCP); err != nil {
-		log.Println("SetDSCP:", err)
+	if config.DSCP != 0 {
+		if err := lis.SetDSCP(config.DSCP); err != nil {
+			log.Println("SetDSCP:", err)
+		}
 	}
 
 	// Drain incoming KCP conversations, configure each one, and hand it off to
@@ -463,7 +465,10 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 	for {
 		conn, err := lis.AcceptKCP()
 		if err != nil {
-			log.Printf("%+v", err)
+			// Closing the other listeners during shutdown also wakes AcceptKCP.
+			if !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, net.ErrClosed) {
+				log.Printf("AcceptKCP on %v: %v", lis.Addr(), err)
+			}
 			// KCP stops its monitor and latches socket read errors. Retrying
 			// AcceptKCP cannot recover this listener, even for a temporary error.
 			return fmt.Errorf("listener %v: %w", lis.Addr(), err)

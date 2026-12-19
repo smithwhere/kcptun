@@ -1,10 +1,57 @@
 package kcp
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
 )
+
+func TestInputRejectsTruncatedSegment(t *testing.T) {
+	k := NewKCP(1, func([]byte, int) {})
+	buf := make([]byte, IKCP_OVERHEAD)
+	seg := segment{conv: k.conv, cmd: IKCP_CMD_PUSH, wnd: 32}
+	seg.encode(buf)
+	for _, size := range []uint32{1, 1500, 1 << 31, ^uint32(0)} {
+		binary.LittleEndian.PutUint32(buf[IKCP_OVERHEAD-4:], size)
+		if got := k.Input(buf, IKCP_PACKET_REGULAR, false); got != -2 {
+			t.Fatalf("truncated segment: got %d, want -2", got)
+		}
+	}
+	if k.rcv_nxt != 0 || len(k.acklist) != 0 || k.PeekSize() >= 0 {
+		t.Fatal("truncated input changed receive state")
+	}
+}
+
+func TestDistinctSelectiveACKsTriggerFastRetransmit(t *testing.T) {
+	for _, firstType := range []PacketType{IKCP_PACKET_FEC, IKCP_PACKET_REGULAR} {
+		k := NewKCP(1, func([]byte, int) {})
+		k.NoDelay(1, 10, 2, 1)
+		for i := 0; i < 3; i++ {
+			k.Send([]byte{byte(i)})
+		}
+		k.flush(IKCP_FLUSH_FULL)
+		defer k.parse_una(k.snd_nxt)
+		ack := segment{conv: k.conv, cmd: IKCP_CMD_ACK, wnd: 32, sn: 1, ts: currentMs()}
+		buf := make([]byte, IKCP_OVERHEAD)
+		ack.encode(buf)
+		// A reconstructed ACK may be followed by its delayed original.
+		for _, typ := range []PacketType{firstType, IKCP_PACKET_REGULAR, IKCP_PACKET_REGULAR} {
+			if k.Input(buf, typ, false) != 0 {
+				t.Fatal("failed to process ACK")
+			}
+		}
+		first := k.snd_buf.at(0)
+		if first.fastack != 1 || first.xmit != 1 {
+			t.Fatalf("duplicate ACK caused extra gap signals or retransmission: fastack=%d xmit=%d", first.fastack, first.xmit)
+		}
+		ack.sn = 2
+		ack.encode(buf)
+		if k.Input(buf, IKCP_PACKET_REGULAR, false) != 0 || first.xmit != 2 {
+			t.Fatal("a second distinct selective ACK did not repair the gap")
+		}
+	}
+}
 
 func TestProgressAndBackpressure(t *testing.T) {
 	k := NewKCP(1, func([]byte, int) {})

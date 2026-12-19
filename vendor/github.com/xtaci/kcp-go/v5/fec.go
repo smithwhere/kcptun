@@ -40,7 +40,6 @@
 package kcp
 
 import (
-	"container/heap"
 	"encoding/binary"
 	"sync/atomic"
 	"time"
@@ -64,44 +63,20 @@ func (bts fecPacket) seqid() uint32 { return binary.LittleEndian.Uint32(bts) }
 func (bts fecPacket) flag() uint16  { return binary.LittleEndian.Uint16(bts[4:]) }
 func (bts fecPacket) data() []byte  { return bts[6:] }
 
-// shardHeap holds a corelated set of datashards from the peers
-type shardHeap struct {
-	elements []fecPacket
-	marks    map[uint32]struct{} // to avoid duplicates
+// Each FEC group has at most 256 distinct positions. Keep the bitmap
+// through expiry, even after releasing the group's packet buffers.
+type shardGroup struct {
+	elements  []fecPacket
+	seen      [4]uint64
+	hasParity bool
+	complete  bool
 }
 
-func newShardHeap() *shardHeap {
-	h := &shardHeap{
-		marks: make(map[uint32]struct{}),
+func (g *shardGroup) release() {
+	for _, pkt := range g.elements {
+		defaultBufferPool.Put(pkt)
 	}
-	heap.Init(h)
-	return h
-}
-
-func (h *shardHeap) Len() int { return len(h.elements) }
-
-func (h *shardHeap) Less(i, j int) bool {
-	return _itimediff(h.elements[j].seqid(), h.elements[i].seqid()) > 0
-}
-
-func (h *shardHeap) Swap(i, j int) { h.elements[i], h.elements[j] = h.elements[j], h.elements[i] }
-func (h *shardHeap) Push(x any) {
-	h.elements = append(h.elements, x.(fecPacket))
-	h.marks[x.(fecPacket).seqid()] = struct{}{}
-}
-
-func (h *shardHeap) Pop() any {
-	n := len(h.elements)
-	x := h.elements[n-1]
-	h.elements[n-1] = nil // clear to avoid memory leak
-	h.elements = h.elements[:n-1]
-	delete(h.marks, x.seqid())
-	return x
-}
-
-func (h *shardHeap) Has(sn uint32) bool {
-	_, exists := h.marks[sn]
-	return exists
+	g.elements = nil
 }
 
 // fecDecoder for decoding incoming packets
@@ -109,16 +84,14 @@ type fecDecoder struct {
 	dataShards   int
 	parityShards int
 	shardSize    int
-	shardSet     map[uint32]*shardHeap // shardMap[initial shard id] = shardHeap
-	paws         uint32                // Protect Against Wrapped Sequence numbers
+	shardSet     map[uint32]*shardGroup
+	paws         uint32 // Protect Against Wrapped Sequence numbers
 
-	// record the latest recovered shard id
-	// the shards smaller than this one will be discarded
+	// The receive window includes this group and maxShardSets earlier groups.
 	newestShardId uint32
 
 	// caches
 	decodeCache [][]byte
-	flagCache   []bool
 
 	// RS decoder
 	codec reedsolomon.Encoder
@@ -133,7 +106,7 @@ func newFECDecoder(dataShards, parityShards int) *fecDecoder {
 		return nil
 	}
 
-	if dataShards+parityShards > 256 {
+	if dataShards > 256-parityShards {
 		return nil
 	}
 
@@ -141,7 +114,7 @@ func newFECDecoder(dataShards, parityShards int) *fecDecoder {
 	dec.dataShards = dataShards
 	dec.parityShards = parityShards
 	dec.shardSize = dataShards + parityShards
-	dec.shardSet = make(map[uint32]*shardHeap)
+	dec.shardSet = make(map[uint32]*shardGroup)
 	dec.paws = 0xffffffff / uint32(dec.shardSize) * uint32(dec.shardSize)
 	codec, err := reedsolomon.New(dataShards, parityShards)
 	if err != nil {
@@ -149,33 +122,21 @@ func newFECDecoder(dataShards, parityShards int) *fecDecoder {
 	}
 	dec.codec = codec
 	dec.decodeCache = make([][]byte, dec.shardSize)
-	dec.flagCache = make([]bool, dec.shardSize)
 	return dec
 }
 
 // decode a fec packet
 func (dec *fecDecoder) decode(in fecPacket) (recovered [][]byte) {
-	// Sample the packet type for auto-tuning
-	if in.flag() == typeData {
-		dec.autoTune.Sample(true, in.seqid())
-	} else {
-		dec.autoTune.Sample(false, in.seqid())
-	}
-
-	// check seqid < paws to avoid invalid packets
-	if in.seqid() >= dec.paws {
+	seq, flag := in.seqid(), in.flag()
+	if seq >= dec.paws {
 		return nil
 	}
 
 	// check if the packet type matches the current FEC parameters
-	if in.seqid()%uint32(dec.shardSize) < uint32(dec.dataShards) {
-		if in.flag() != typeData { // expect typeData
-			dec.shouldTune = true
-		}
-	} else {
-		if in.flag() != typeParity {
-			dec.shouldTune = true
-		}
+	dec.autoTune.Sample(flag == typeData, seq)
+	index := seq % uint32(dec.shardSize)
+	if (index < uint32(dec.dataShards)) != (flag == typeData) {
+		dec.shouldTune = true
 	}
 
 	// perform auto-tuning if the decoder is out of sync.
@@ -184,28 +145,25 @@ func (dec *fecDecoder) decode(in fecPacket) (recovered [][]byte) {
 		autoPS := dec.autoTune.FindPeriod(false)
 
 		// validate the auto-tuned parameters
-		if autoDS > 0 && autoPS > 0 && autoDS+autoPS < 256 {
+		if autoDS > 0 && autoPS > 0 && autoDS+autoPS <= 256 {
 			if autoDS != dec.dataShards || autoPS != dec.parityShards {
+				codec, err := reedsolomon.New(autoDS, autoPS)
+				if err != nil {
+					return nil
+				}
 				// apply the new FEC parameters
 				dec.dataShards = autoDS
 				dec.parityShards = autoPS
 				dec.shardSize = autoDS + autoPS
 				// recycle old shards before creating new shardSet
 				for _, shard := range dec.shardSet {
-					for _, pkt := range shard.elements {
-						defaultBufferPool.Put(pkt)
-					}
+					shard.release()
 				}
-				dec.shardSet = make(map[uint32]*shardHeap) // empty the shard set
-				codec, err := reedsolomon.New(autoDS, autoPS)
-				if err != nil {
-					return nil
-				}
+				clear(dec.shardSet)
+				dec.newestShardId = 0
 				dec.codec = codec
 				dec.decodeCache = make([][]byte, dec.shardSize)
-				dec.flagCache = make([]bool, dec.shardSize)
 				dec.paws = 0xffffffff / uint32(dec.shardSize) * uint32(dec.shardSize)
-				//log.Println("autotune to :", dec.dataShards, dec.parityShards)
 			}
 			// reset shouldTune flag regardless of whether parameters changed
 			// to avoid permanent blocking when detected parameters match current ones
@@ -214,113 +172,93 @@ func (dec *fecDecoder) decode(in fecPacket) (recovered [][]byte) {
 		return nil
 	}
 
-	// get the shard heap for this shard id
-	shardId := dec.getShardId(in.seqid())
+	shardId := dec.getShardId(seq)
 	shard, ok := dec.shardSet[shardId]
 	if !ok {
-		shard = newShardHeap()
+		if len(dec.shardSet) == 0 || _itimediff(shardId*uint32(dec.shardSize), dec.newestShardId*uint32(dec.shardSize)) > 0 {
+			dec.newestShardId = shardId
+			atomic.StoreUint64(&DefaultSnmp.FECShardMin, uint64(shardId))
+		} else if dec.expired(shardId) {
+			return nil
+		}
+		shard = &shardGroup{elements: make([]fecPacket, 0, dec.dataShards)}
 		dec.shardSet[shardId] = shard
-		atomic.AddUint64(&DefaultSnmp.FECShardSet, 1)
+		dec.discardShards()
 	}
 
-	// ignore duplicate packets
-	if shard.Has(in.seqid()) {
+	word, bit := index/64, uint64(1)<<(index%64)
+	if shard.seen[word]&bit != 0 {
+		return nil
+	}
+	shard.seen[word] |= bit
+
+	// update statistics for parity shards
+	if flag == typeParity {
+		atomic.AddUint64(&DefaultSnmp.FECParityShards, 1)
+		shard.hasParity = true
+	}
+
+	// Regular data has already gone to KCP. Late parity or a delayed
+	// original must not start a second reconstruction of a delivered group.
+	if shard.complete {
+		return nil
+	}
+	// Intact groups need neither a copy of their last packet nor a
+	// reconstruction cache. All originals have already reached KCP.
+	if !shard.hasParity && len(shard.elements)+1 == dec.dataShards {
+		shard.complete = true
+		shard.release()
+		atomic.AddUint64(&DefaultSnmp.FECFullShardSet, 1)
+		return nil
+	}
+	pkt := fecPacket(defaultBufferPool.Get()[:len(in)])
+	copy(pkt, in)
+	shard.elements = append(shard.elements, pkt)
+
+	if len(shard.elements) < dec.dataShards {
 		return nil
 	}
 
-	// update statistics for parity shards
-	if in.flag() == typeParity {
-		atomic.AddUint64(&DefaultSnmp.FECParityShards, 1)
+	// At least one parity shard arrived before the last original.
+	// Index the buffered packets by FEC position, regardless of arrival order.
+	shards := dec.decodeCache
+	maxlen := 0
+	for _, pkt := range shard.elements {
+		shards[pkt.seqid()%uint32(dec.shardSize)] = pkt.data()
+		maxlen = max(maxlen, len(pkt.data()))
 	}
-
-	// push the packet into the shard heap
-	pkt := fecPacket(defaultBufferPool.Get()[:len(in)])
-	copy(pkt, in)
-	shard.Push(pkt)
-
-	// try to recover data if we have enough shards
-	if shard.Len() >= dec.dataShards {
-		var numDataShard, maxlen int
-
-		// prepare the decode cache
-		shards := dec.decodeCache
-		shardsflag := dec.flagCache
-		for k := range dec.decodeCache {
-			shards[k] = nil
-			shardsflag[k] = false
-		}
-
-		// pop all shards from the heap and fill into the decode cache
-		var pkts []fecPacket
-		for shard.Len() > 0 {
-			pkt := shard.Pop().(fecPacket)
-			pkts = append(pkts, pkt)
-			seqid := pkt.seqid()
-			shards[seqid%uint32(dec.shardSize)] = pkt.data()
-			shardsflag[seqid%uint32(dec.shardSize)] = true
-			if pkt.flag() == typeData {
-				numDataShard++
-			}
-			if len(pkt.data()) > maxlen {
-				maxlen = len(pkt.data())
-			}
-		}
-
-		// case 1: all data shards are present
-		if numDataShard == dec.dataShards {
-			atomic.AddUint64(&DefaultSnmp.FECFullShardSet, 1)
-		} else { // case 2: some data shards are missing, try to recover
-			// fill '0' into the tail of each shard to make them equal-sized
-			var newBuffers [][]byte
-			for k := range shards {
-				if shards[k] != nil {
-					dlen := len(shards[k])
-					shards[k] = shards[k][:maxlen]
-					clear(shards[k][dlen:])
-				} else if k < dec.dataShards {
-					// prepare memory for the data recovery
-					shards[k] = defaultBufferPool.Get()[:0]
-					newBuffers = append(newBuffers, shards[k])
-				}
-			}
-
-			// Reed-Solomon Erasure Code Decoding
-			if err := dec.codec.ReconstructData(shards); err == nil {
-				for k := range shards[:dec.dataShards] {
-					if !shardsflag[k] {
-						recovered = append(recovered, shards[k])
-					}
-				}
-			} else {
-				// recovery failed, record the error
-				atomic.AddUint64(&DefaultSnmp.FECErrs, 1)
-				// recycle new buffers if failed
-				// NOTE: if success, these buffers are returned in 'recovered' and will be recycled by the caller
-				for _, buf := range newBuffers {
-					defaultBufferPool.Put(buf)
-				}
-			}
-
-			// record the number of recovered packets
-			atomic.AddUint64(&DefaultSnmp.FECRecovered, uint64(len(recovered)))
-		}
-
-		// recycle the packets
-		for _, pkt := range pkts {
-			defaultBufferPool.Put(pkt)
+	// Equalize the sizes and reserve pooled memory for missing data.
+	for k, data := range shards {
+		if data != nil {
+			shards[k] = data[:maxlen]
+			clear(shards[k][len(data):])
+		} else if k < dec.dataShards {
+			shards[k] = defaultBufferPool.Get()[:0]
 		}
 	}
 
-	// update the newest shard id
-	if _itimediff(shardId*uint32(dec.shardSize), dec.newestShardId*uint32(dec.shardSize)) > 0 {
-		dec.newestShardId = shardId
-		atomic.StoreUint64(&DefaultSnmp.FECShardMin, uint64(dec.newestShardId))
+	err := dec.codec.ReconstructData(shards)
+	for i, data := range shards[:dec.dataShards] {
+		if shard.seen[i/64]&(uint64(1)<<(i%64)) != 0 {
+			continue
+		}
+		if err != nil {
+			defaultBufferPool.Put(data)
+		} else {
+			// The caller releases recovered buffers after KCP input.
+			recovered = append(recovered, data)
+		}
 	}
-
-	// try to discard shard sets that are too old
-	dec.discardShards()
-
-	return
+	clear(shards)
+	shard.release()
+	if err != nil {
+		*shard = shardGroup{}
+		atomic.AddUint64(&DefaultSnmp.FECErrs, 1)
+		return nil
+	}
+	shard.complete = true
+	atomic.AddUint64(&DefaultSnmp.FECRecovered, uint64(len(recovered)))
+	return recovered
 }
 
 // getShardId calculates the shard id based on the sequence id
@@ -328,15 +266,19 @@ func (dec *fecDecoder) getShardId(seqid uint32) uint32 {
 	return seqid / uint32(dec.shardSize)
 }
 
+// The encoder wraps at paws, which is a whole number of groups.
+func (dec *fecDecoder) expired(id uint32) bool {
+	if id > dec.newestShardId {
+		return dec.paws/uint32(dec.shardSize)-id+dec.newestShardId > maxShardSets
+	}
+	return dec.newestShardId-id > maxShardSets
+}
+
 // discardShards removes shards that are too old from the shardSet
 func (dec *fecDecoder) discardShards() {
 	for shardId, shard := range dec.shardSet {
-		// discard shards that are too old
-		if _itimediff(dec.newestShardId*uint32(dec.shardSize), shardId*uint32(dec.shardSize)) > maxShardSets*int32(dec.shardSize) {
-			//println("flushing shard", shardId, "minShardId", dec.minShardId, _itimediff(dec.minShardId, shardId))
-			for _, pkt := range shard.elements {
-				defaultBufferPool.Put(pkt)
-			}
+		if dec.expired(shardId) {
+			shard.release()
 			delete(dec.shardSet, shardId)
 		}
 	}
