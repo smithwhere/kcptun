@@ -57,8 +57,17 @@ func enableRecvDrops(conn net.PacketConn) bool {
 
 func newReadBatch(conn net.PacketConn) []ipv4.Message {
 	msgs := make([]ipv4.Message, batchSize)
+	// Keep all payload storage in one slab. Each message still owns a
+	// disjoint slice, while one allocation replaces batchSize small heap
+	// allocations per listener. This matters when a port range creates many
+	// listeners and also reduces GC work without changing batch behavior.
+	payload := make([]byte, batchSize*mtuLimit)
+	buffers := make([][]byte, batchSize)
 	for i := range msgs {
-		msgs[i].Buffers = [][]byte{make([]byte, mtuLimit)}
+		start := i * mtuLimit
+		end := start + mtuLimit
+		buffers[i] = payload[start:end:end]
+		msgs[i].Buffers = buffers[i : i+1 : i+1]
 	}
 	if enableRecvDrops(conn) {
 		// Leave space for packet info, TTL/hop limit and traffic class on

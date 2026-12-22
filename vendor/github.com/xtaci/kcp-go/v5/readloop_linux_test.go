@@ -40,6 +40,29 @@ func TestRecvDropCounter(t *testing.T) {
 	}
 }
 
+func TestNewReadBatchUsesDisjointPayloads(t *testing.T) {
+	msgs := newReadBatch(nil)
+	if len(msgs) != batchSize {
+		t.Fatalf("got %d messages, want %d", len(msgs), batchSize)
+	}
+
+	for i := range msgs {
+		if len(msgs[i].Buffers) != 1 {
+			t.Fatalf("message %d has %d buffers, want 1", i, len(msgs[i].Buffers))
+		}
+		payload := msgs[i].Buffers[0]
+		if len(payload) != mtuLimit || cap(payload) != mtuLimit {
+			t.Fatalf("message %d payload len/cap = %d/%d, want %d/%d", i, len(payload), cap(payload), mtuLimit, mtuLimit)
+		}
+		payload[0] = byte(i)
+	}
+	for i := range msgs {
+		if got := msgs[i].Buffers[0][0]; got != byte(i) {
+			t.Fatalf("message %d payload was aliased, got %d", i, got)
+		}
+	}
+}
+
 func TestRecvDropsLoopback(t *testing.T) {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
