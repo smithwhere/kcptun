@@ -12,7 +12,58 @@ permissions:
   contents: write
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare build metadata
+        id: metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ "${GITHUB_REF_NAME}" == release/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#release/v}"
+          else
+            VERSION="$(date -u +%Y%m%d)"
+          fi
+          if [[ ! "${VERSION}" =~ ^[0-9]{8}([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version for ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          # Manual builds do not publish and need no release metadata.
+          [[ "${GITHUB_EVENT_NAME}" == push ]] || exit 0
+          tag="v${VERSION}"
+          notes="docs/releases/${tag}.md"
+          if [[ ! -f "${notes}" || ! -s "${notes}" ]]; then
+            echo "::error::Missing or empty ${notes}"
+            exit 1
+          fi
+          deb="$(dpkg-parsechangelog -l dist/linux/debian/changelog -S Version)"
+          rpm="$(awk '$1 == "Version:" {print $2}' dist/linux/kcptun.spec.rpm)"
+          if [[ "${deb%-*}" != "${VERSION}" || "${rpm}" != "${VERSION}" ]]; then
+            echo "::error::Expected ${VERSION}, found Debian ${deb} and RPM ${rpm}"
+            exit 1
+          fi
+          # Never move an existing release tag to a different commit.
+          existing="$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | tail -1 | cut -f1)"
+          if [[ -n "${existing}" && "${existing}" != "${GITHUB_SHA}" ]]; then
+            echo "Tag already points at a different commit: ${tag}" >&2
+            exit 1
+          fi
+
   build:
+    needs: preflight
     name: build-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm_suffix }}
     runs-on: ubuntu-latest
     strategy:
@@ -105,22 +156,10 @@ jobs:
           go-version: '1.26.12'
           cache: true
 
-      - name: Prepare build metadata
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          elif [[ "${GITHUB_REF_NAME}" == release/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#release/v}"
-          else
-            VERSION="$(date -u +%Y%m%d)"
-          fi
-          [[ "${VERSION}" =~ ^[0-9]{8}([.-][0-9A-Za-z.-]+)?$ ]]
-          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
-
       - name: Build and package
         shell: bash
         env:
+          VERSION: ${{ needs.preflight.outputs.version }}
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}

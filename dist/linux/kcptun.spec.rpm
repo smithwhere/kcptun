@@ -3,7 +3,7 @@
 %global         __os_install_post /usr/lib/rpm/brp-compress %{nil}
 
 Name:           kcptun
-Version:        20261219
+Version:        20261220
 Release:        1
 Summary:        A Stable & Secure Tunnel based on KCP with N:M multiplexing and FEC
 
@@ -132,6 +132,10 @@ EOF
 %doc README.md Dockerfile
 
 %changelog
+* Sun Dec 20 2026 kcptun contributors <noreply@users.noreply.github.com> - 20261220-1
+- 更新至 v20261220，修复 KCP 重传、FEC 重复恢复和 UDP 短写处理。
+- 修复 smux 流重复关闭问题，改进跨平台输入校验。
+
 * Sat Dec 19 2026 kcptun contributors <noreply@users.noreply.github.com> - 20261219-1
 - 更新至 v20261219，改进大窗口重传调度和 Linux 批量发送队列处理。
 - 改进会话复用探测、连接预热以及客户端临时资源耗尽后的恢复。
