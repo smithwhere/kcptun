@@ -30,7 +30,9 @@ import (
 )
 
 const (
-	bufSize = 4096
+	// Use a transport-sized block so the TCP-to-smux fallback performs fewer
+	// reads and writes without delaying short packets.
+	bufSize = 32 * 1024
 )
 
 // bufPool is a pool of byte slices used for io.Copy operations.

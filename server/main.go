@@ -312,6 +312,7 @@ func main() {
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}
+		warnListenerSocketBudget(mp, config.SockBuf)
 		if config.QPP {
 			_, err := std.ValidateQPPParams(config.QPPCount, config.Key)
 			checkError(err)
@@ -391,7 +392,14 @@ func main() {
 
 		// Spawn an accept loop per listener and track each goroutine via WaitGroup.
 		var wg sync.WaitGroup
-		var listeners []io.Closer
+		// Reserve the listener slice up front. A port range can contain many
+		// sockets, and repeated growth here only adds startup allocations.
+		portCount := int(mp.MaxPort - mp.MinPort + 1)
+		listenerCapacity := portCount
+		if config.TCP {
+			listenerCapacity *= 2
+		}
+		listeners := make([]io.Closer, 0, listenerCapacity)
 		defer func() {
 			if err := closeListeners(listeners); err != nil {
 				log.Printf("listener cleanup: %v", err)
